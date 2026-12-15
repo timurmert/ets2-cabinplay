@@ -67,6 +67,13 @@
       <div class="wx-text"><b id="wx-place"></b><small id="wx-sky"></small></div>
       <div class="wx-clock"><b id="wx-time"></b><small data-i18n="wxGameTime"></small></div>
     </div>
+    <!-- How to use the screen from inside the game, in the day's (and the weather's) place until
+         it is closed or control mode has been used once (layoutTip in shell.js). -->
+    <div id="tip-card" class="card" hidden>
+      <div id="tip-icon"><svg viewBox="0 0 24 24"><path d="M7 3.5v15.5l4.2-4.1 2.9 6.1 2.6-1.2-2.9-6h5.9z"/></svg></div>
+      <div class="upd-text"><div id="tip-title"></div><div id="tip-sub"></div></div>
+      <button id="tip-close">×</button>
+    </div>
     <!-- Takes the day's place while there is news about an update (shell.js). -->
     <div id="update-card" class="card" hidden>
       <div id="upd-icon"><svg viewBox="0 0 24 24"><path id="upd-icon-path" d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></svg></div>

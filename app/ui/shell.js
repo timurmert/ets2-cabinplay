@@ -693,17 +693,56 @@
 
   // ---- weather card: the city the truck is in (or near), the weather there at the hour the
   // game's clock shows, the game's clock, and the job's destination. It takes the day card's
-  // place while the game says where the truck is; news about an update goes over both.
+  // place while the game says where the truck is; the control mode tip goes over both, and
+  // news about the game or an update over all three.
   const WEATHER = window.CabinPlayWeather;
   const CITIES = window.CABINPLAY_CITIES || {};
   let newsShown = false;
+  let tipShown = false;
   let weatherShown = false;
   let here = null;
   let hereAt = 0;
 
   function layoutBottomCard() {
-    $('day-card').hidden = newsShown || weatherShown;
-    $('weather-card').hidden = newsShown || !weatherShown;
+    $('day-card').hidden = newsShown || tipShown || weatherShown;
+    $('tip-card').hidden = newsShown || !tipShown;
+    $('weather-card').hidden = newsShown || tipShown || !weatherShown;
+  }
+
+  // ---- control mode tip: how to use the screen from inside the game, with the key the player
+  // gave control mode. It goes for good once it is closed or control mode has been used, and
+  // that is kept here like the language, so it does not come back on the next run.
+  let tipDone = false;
+  try { tipDone = localStorage.getItem('cabinplay.controlTip') === 'done'; } catch (e) { /* storage unavailable */ }
+  let tipDrawn = '';
+
+  function endTip() {
+    tipDone = true;
+    try { localStorage.setItem('cabinplay.controlTip', 'done'); } catch (e) { /* storage unavailable */ }
+    layoutTip();
+  }
+  $('tip-close').addEventListener('click', endTip);
+
+  function layoutTip() {
+    if (!tipDone && state.game && state.game.control) return endTip();
+    // Control mode always has a key, but none is known until the host's config has come.
+    const key = bindingOf('control').key;
+    const show = !tipDone && !!key;
+    if (show !== tipShown) {
+      tipShown = show;
+      layoutBottomCard();
+    }
+    if (!show || tipDrawn === `${key}-${language}`) return;
+    tipDrawn = `${key}-${language}`;
+    // The keys as in Settings > Controls, where the language puts them in the sentence.
+    const [before, after = ''] = t('tipTitle').split('{keys}');
+    const keys = ['Ctrl', 'Alt', keyLabel(key)].map((name) => {
+      const el = document.createElement('kbd');
+      el.textContent = name;
+      return el;
+    });
+    $('tip-title').replaceChildren(before, ...keys, after);
+    $('tip-sub').textContent = t('tipSub');
   }
 
   // the card is redrawn on every state, but only what changed is written to the page
@@ -1108,6 +1147,7 @@
     if (shows('truck')) renderTruck(game, state.vehicle);
     if (view === 'home') layoutWeather();
     layoutNotice();
+    layoutTip(); // on every view: control mode can be used from any of them
 
     // dock: one shortcut per open app
     const shown = dockApps();
@@ -1195,6 +1235,7 @@
         layoutUpdate();
         layoutControlOptions();
         layoutNoticeOption();
+        layoutTip(); // control mode's key may have changed
         refreshTitles();
         if (JSON.stringify(config.icons || {}) !== iconsShown) layoutSites();
       }
