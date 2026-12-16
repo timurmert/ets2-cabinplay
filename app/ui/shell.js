@@ -466,6 +466,56 @@
     }
   }, true);
 
+  // ---- control mode tip: once per install, a window over the home screen that tells how to
+  // use the screen from inside the game, with control mode's key. It shows while the screen is
+  // fitted and the home screen is in front (opened apps are drawn over this page), and goes for
+  // good once "Got it" is clicked or Enter pressed. While control mode is on it turns green and
+  // asks for that click, so the mouse has been used once. Kept here like the language.
+  let tipDone = false;
+  try { tipDone = localStorage.getItem('cabinplay.controlTip') === 'done'; } catch (e) { /* storage unavailable */ }
+  let tipDrawn = '';
+
+  function endControlTip() {
+    tipDone = true;
+    try { localStorage.setItem('cabinplay.controlTip', 'done'); } catch (e) { /* storage unavailable */ }
+    $('control-tip').hidden = true;
+  }
+  $('tip-ok').addEventListener('click', endControlTip);
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || $('control-tip').hidden || keyCapture) return;
+    e.preventDefault();
+    endControlTip();
+  });
+
+  function layoutControlTip() {
+    const game = state.game || {};
+    // Control mode always has a key, but none is known until the host's config has come.
+    const key = bindingOf('control').key;
+    const show = !tipDone && !!key && !!game.mounted && state.view === 'home' && !state.active && !state.split;
+    $('control-tip').hidden = !show;
+    if (!show) return;
+    const on = !!game.control;
+    const drawn = `${key}-${language}-${on}`;
+    if (drawn === tipDrawn) return;
+    tipDrawn = drawn;
+    $('control-tip').classList.toggle('on', on);
+    $('tip-icon-path').setAttribute('d', on ? 'M5 12.5l4.5 4.5L19 7.5' : 'M7 3.5v15.5l4.2-4.1 2.9 6.1 2.6-1.2-2.9-6h5.9z');
+    if (on) {
+      $('tip-title').textContent = t('ctlTipOnTitle');
+      $('tip-sub').textContent = t('ctlTipOnSub');
+      return;
+    }
+    // The keys as in Settings > Controls, where the language puts them in the sentence.
+    const [before, after = ''] = t('ctlTipTitle').split('{keys}');
+    const keys = ['Ctrl', 'Alt', keyLabel(key)].map((name) => {
+      const el = document.createElement('kbd');
+      el.textContent = name;
+      return el;
+    });
+    $('tip-title').replaceChildren(before, ...keys, after);
+    $('tip-sub').textContent = t('ctlTipSub');
+  }
+
   // The buttons' tooltips name their shortcuts.
   function refreshTitles() {
     $('dock-home').title = shortcut('home');
@@ -1108,6 +1158,7 @@
     if (shows('truck')) renderTruck(game, state.vehicle);
     if (view === 'home') layoutWeather();
     layoutNotice();
+    layoutControlTip();
 
     // dock: one shortcut per open app
     const shown = dockApps();
@@ -1195,6 +1246,7 @@
         layoutUpdate();
         layoutControlOptions();
         layoutNoticeOption();
+        layoutControlTip(); // control mode's key may have changed
         refreshTitles();
         if (JSON.stringify(config.icons || {}) !== iconsShown) layoutSites();
       }

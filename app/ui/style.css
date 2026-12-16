@@ -505,6 +505,44 @@ kbd {
 .sheet p.sheet-note { margin-top: 8px; font-size: 13px; }
 .sheet-actions button:active, .tab-actions button:active, .split-actions button:active { transform: scale(.96); }
 
+/* ---------------------------------------------------------------- control mode tip */
+
+/* Once per install, over the whole home screen: control mode's keys, large. While control mode
+   is on (.on) it turns green and asks for a click on its button. No backdrop blur and no endless
+   animation: every change on this page is a new frame the app sends into the game. */
+#control-tip {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 0, 0, .74);
+}
+.tip-box {
+  width: 640px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 26px 40px 24px;
+  border-radius: 28px;
+  background: rgba(34, 34, 44, .95);
+  border: 1px solid var(--card-border);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, .5);
+  text-align: center;
+}
+#tip-icon { width: 64px; height: 64px; border-radius: 18px; display: grid; place-items: center; background: #5e5ce6; color: #fff; transition: background .2s ease; }
+#tip-icon svg { width: 36px; height: 36px; stroke-width: 2.4; }
+#control-tip.on #tip-icon { background: #30d158; }
+#tip-title { margin-top: 16px; font-size: 28px; font-weight: 700; line-height: 1.35; }
+#tip-title kbd { min-width: 44px; margin: 0 3px; padding: 2px 12px; border-radius: 10px; font-size: 24px; font-weight: 700; vertical-align: 1px; background: rgba(255, 255, 255, .16); border-bottom: 3px solid rgba(255, 255, 255, .22); }
+#tip-title kbd:last-of-type { margin-right: 1px; } /* "F8, um ..." keeps its comma close */
+#tip-sub { margin-top: 10px; font-size: 17px; line-height: 1.4; color: var(--fg-dim); }
+#tip-ok { margin-top: 20px; min-width: 200px; padding: 12px 28px; border-radius: 16px; font-size: 19px; font-weight: 700; background: rgba(255, 255, 255, .12); transition: background .2s ease; }
+#tip-ok:hover { background: rgba(255, 255, 255, .2); }
+#control-tip.on #tip-ok { background: var(--accent); color: #fff; box-shadow: 0 0 0 0 rgba(10, 132, 255, .6); animation: tip-ok 1.6s ease-out 3; }
+#tip-ok:active { transform: scale(.96); }
+@keyframes tip-ok { 0% { box-shadow: 0 0 0 0 rgba(10, 132, 255, .6); } 70%, 100% { box-shadow: 0 0 0 14px rgba(10, 132, 255, 0); } }
+
 /* ---------------------------------------------------------------- side by side */
 
 /* Two apps next to each other. A site's half is a browser view the host lays there; the
@@ -903,6 +941,14 @@ body[data-theme="light"] {
 [data-theme="light"] .stepper input::-webkit-slider-runnable-track { background: rgba(0, 0, 0, .14); }
 [data-theme="light"] .stepper input::-webkit-slider-thumb { box-shadow: 0 1px 4px rgba(0, 0, 0, .35); }
 [data-theme="light"] kbd { background: rgba(0, 0, 0, .08); }
+
+/* control mode tip */
+[data-theme="light"] #control-tip { background: rgba(255, 255, 255, .72); }
+[data-theme="light"] .tip-box { background: rgba(248, 248, 250, .97); box-shadow: 0 20px 60px rgba(0, 0, 0, .18); }
+[data-theme="light"] #tip-title kbd { background: rgba(0, 0, 0, .07); border-bottom-color: rgba(0, 0, 0, .16); }
+[data-theme="light"] #tip-ok { background: rgba(0, 0, 0, .07); }
+[data-theme="light"] #tip-ok:hover { background: rgba(0, 0, 0, .11); }
+[data-theme="light"] #control-tip.on #tip-ok { background: var(--accent); }
 
 /* side by side */
 [data-theme="light"] #split-line { background: #d1d1d6; }

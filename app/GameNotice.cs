@@ -60,7 +60,7 @@ internal sealed unsafe class GameNotice : IDisposable
         *(uint*)(_base + VisibleOffset) = 0;
     }
 
-    /// <summary>A dark card: a warning sign, "CabinPlay", the title and up to two lines of text.</summary>
+    /// <summary>A dark card: a warning sign, "CabinPlay", the title and up to three lines of text.</summary>
     private static Bitmap Render(string title, string text)
     {
         using var labelFont = new Font("Segoe UI Semibold", 17f, GraphicsUnit.Pixel);
@@ -78,7 +78,8 @@ internal sealed unsafe class GameNotice : IDisposable
             bodyHeight = (int)Math.Ceiling(g.MeasureString(text, textFont, textWidth, format).Height);
         }
         titleHeight = Math.Min(titleHeight, 2 * titleFont.Height);
-        bodyHeight = Math.Min(bodyHeight, 2 * textFont.Height + 2);
+        // three lines: the "no screen" text also says what to do when one is fitted but stays black
+        bodyHeight = Math.Min(bodyHeight, 3 * textFont.Height + 2);
         int labelHeight = labelFont.Height + 2;
         int height = Math.Min(MaxHeight, Math.Max(Pad * 2 + IconSize, Pad * 2 + labelHeight + titleHeight + 4 + bodyHeight));
 

@@ -43,6 +43,9 @@ internal sealed partial class GameLog
     /// <summary>The version of the CabinPlay mod that is active, as its manifest says.</summary>
     public string? ModVersion { get; private set; }
 
+    /// <summary>The graphics card the game renders with. On a laptop it is often not the one the app uses.</summary>
+    public string? Adapter { get; private set; }
+
     /// <summary>Bumped each time a profile's mods have been listed.</summary>
     public int ModLists { get; private set; }
 
@@ -54,6 +57,9 @@ internal sealed partial class GameLog
 
     [GeneratedRegex(@"New profile selected: '(.*)'")]
     private static partial Regex ProfileLine();
+
+    [GeneratedRegex(@"\[dxgi\] Using adapter: (.+)")]
+    private static partial Regex AdapterLine();
 
     [GeneratedRegex(@"\[mods\] Active (\d+) mods")]
     private static partial Regex ModsLine();
@@ -111,7 +117,7 @@ internal sealed partial class GameLog
         _offset = 0;
         _partial.Clear();
         _modsLeft = 0;
-        GameVersion = Profile = ModVersion = null;
+        GameVersion = Profile = ModVersion = Adapter = null;
         ModActive = null;
     }
 
@@ -141,6 +147,10 @@ internal sealed partial class GameLog
         if (GameVersion is null && (m = VersionLine().Match(line)).Success)
         {
             GameVersion = m.Groups[1].Value;
+        }
+        else if (Adapter is null && (m = AdapterLine().Match(line)).Success)
+        {
+            Adapter = m.Groups[1].Value.Trim();
         }
         else if ((m = ProfileLine().Match(line)).Success)
         {
@@ -174,6 +184,7 @@ internal sealed partial class GameLog
             return "Game log: not found at " + LogPath;
         return $"Game log: version {log.GameVersion ?? "?"}{(log.VersionTested ? "" : $" (not tested, CabinPlay is for {TestedText})")}, " +
                $"profile '{log.Profile ?? "?"}', CabinPlay mod " +
-               (log.ModActive switch { true => $"active (version {log.ModVersion})", false => "NOT active in this profile", _ => "not listed yet" });
+               (log.ModActive switch { true => $"active (version {log.ModVersion})", false => "NOT active in this profile", _ => "not listed yet" }) +
+               $"{Environment.NewLine}Game graphics card: {log.Adapter ?? "?"}";
     }
 }
