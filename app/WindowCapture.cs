@@ -117,7 +117,7 @@ internal sealed unsafe class WindowCapture : IDisposable
         if (((delegate* unmanaged[Stdcall]<IntPtr, byte*, int>)Vtbl(adapter, 8))(adapter, desc) >= 0)
         {
             string name = new string((char*)desc, 0, 128).Split('\0')[0];
-            Log.Write($"graphics card: {name}, {(ulong)*(nuint*)(desc + 272) / (1024 * 1024)} MB");
+            Log.Write($"graphics card of the app (the game may use another): {name}, {(ulong)*(nuint*)(desc + 272) / (1024 * 1024)} MB");
         }
         Marshal.Release(adapter);
     }

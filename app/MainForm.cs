@@ -58,6 +58,7 @@ internal sealed class MainForm : Form
     private bool _everConnected;
     private bool _leftWithGame;     // closing because the game closed (or crashed)
     private long _lastConnectedTick = Environment.TickCount64;
+    private long _lastProcessCheckTick;
     private readonly ToolStripMenuItem _showItem = new(), _hideItem = new(), _topMostItem = new() { CheckOnClick = true },
                                        _centerItem = new(), _exitItem = new();
     private readonly GameEvent[] _events = new GameEvent[256];
@@ -1136,10 +1137,34 @@ internal sealed class MainForm : Form
         long patience = _everConnected ? 5_000 : 300_000;
         if (now - _lastConnectedTick < patience)
             return false;
+        // No frames is not always no game: loading from the menu into the world can draw none
+        // for longer than that (seen 2026-12-17: the app closed, the screen stayed black). Wait
+        // while the game's process is there, looking at most once a second.
+        if (_everConnected)
+        {
+            if (now - _lastProcessCheckTick < 1000)
+                return false;
+            _lastProcessCheckTick = now;
+            if (GameProcessRunning())
+                return false;
+        }
         Log.Write("game is gone: closing");
         _leftWithGame = true;
         Close();
         return true;
+    }
+
+    private static bool GameProcessRunning()
+    {
+        foreach (string name in new[] { "eurotrucks2", "amtrucks" })
+        {
+            System.Diagnostics.Process[] found = System.Diagnostics.Process.GetProcessesByName(name);
+            foreach (System.Diagnostics.Process p in found)
+                p.Dispose();
+            if (found.Length > 0)
+                return true;
+        }
+        return false;
     }
 
     private const string HoldMediaScript = """

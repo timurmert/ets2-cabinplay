@@ -17,46 +17,67 @@ BADGE = ("https://img.shields.io/endpoint?url=" + quote("https://raw.githubuserc
          + "&style=for-the-badge&logo=github&logoColor=white&labelColor=24292f&color=2ea44f&label=")
 # VirusTotal report of the released setup and its result (also shown in
 # docs/media/virustotal.png); update them after a release.
-VIRUSTOTAL = "https://www.virustotal.com/gui/file/9f951da34b10f6df9d8ec67a2a434627079b4eb7a674515fcd1b19a0bc74d1f2?nocache=1"
-VT_SCORE = "0/44"
-VT_ENGINES = "44"
+VIRUSTOTAL = "https://www.virustotal.com/gui/file/5b22c3790c4cf803dea432e5fd058eb3d000df1f34e6b347015034da8af8a043?nocache=1"
+VT_SCORE = "0/67"
+VT_ENGINES = "67"
 VT_BADGE = "https://img.shields.io/static/v1?style=for-the-badge&logo=virustotal&logoColor=white&labelColor=394EFF&color=2ea44f&label=VirusTotal&message="
 # What changed in this release: shown at the top of each language on the release page
 # only (not in the READMEs). Rewrite it for every release.
 WHATS_NEW = {
     "en": """### What's new in {version}
 
-- **Volvo 9700 workshop fixed:** in the Coaches DLC's Volvo 9700 double-decker, the workshop's interior accessories screen no longer breaks, so CabinPlay's screens and the game's own accessories can be fitted again. The look up the stairs to the upper deck is gone (the game does not draw the upper deck from the driver's seat anyway); the passenger seat view and the passengers' TV stay. Nothing changes in the trucks or the other buses.
+- **The screen works on more PCs:** on some PCs the CabinPlay screen stayed black and the app said no screen was fitted, although it was. It now works there too, control mode and the game's map included.
+- **No black screen after a long load:** when the game took a while to load into the world, CabinPlay closed itself and the screen stayed black until you pressed `Ctrl+Alt+C`. It now waits for the game.
+- **How to use the screen, shown once:** a window on the home screen shows the keys that open control mode (`Ctrl+Alt+C`), so you can use the screen with the mouse and keyboard from inside the game. Click *Got it* and it is gone for good.
+- **Clearer notice:** when no screen is found, the notice now also says what to do if the screen is fitted but stays black: create an error report in *Settings* and send it to us. *Settings* now tells you where to send it (contact@hydrabon.com or our Discord), and the report carries more detail, so we rarely need to ask you for more.
 
 **Already using CabinPlay 1.2.0 or newer?** The update comes by itself: it installs when you close the game. Using an older version? Close the game, download **CabinPlay-Setup-{version}.exe** below and run it.""",
     "tr": """### {version} sürümünde neler var
 
-- **Volvo 9700'de servis düzeldi:** Coaches DLC'nin iki katlı Volvo 9700 otobüsünde servisteki iç aksesuar ekranı artık bozulmuyor; CabinPlay ekranları da oyunun kendi aksesuarları da yeniden takılabiliyor. Merdivenden üst kata bakış kaldırıldı (oyun üst katı sürücü koltuğundan zaten çizmiyordu); yolcu koltuğu görünümü ve yolcu TV'si yerinde. Tırlarda ve diğer otobüslerde hiçbir şey değişmedi.
+- **Ekran daha çok bilgisayarda çalışıyor:** Bazı bilgisayarlarda CabinPlay ekranı takılı olduğu halde siyah kalıyor, uygulama da ekran takılı değil diyordu. Artık oralarda da çalışıyor; kontrol modu ve oyunun haritası dahil.
+- **Uzun yüklemeden sonra siyah ekran yok:** Oyunun dünyayı yüklemesi uzun sürdüğünde CabinPlay kendini kapatıyor, ekran `Ctrl+Alt+C`'ye basana kadar siyah kalıyordu. Artık oyunu bekliyor.
+- **Ekranın nasıl kullanılacağını bir kez gösteren pencere:** Ana ekranda kontrol modunu açan tuşları (`Ctrl+Alt+C`) gösteren bir pencere çıkıyor; böylece ekranı oyunun içinden fare ve klavyeyle kullanabilirsin. *Anladım*'a bastığında bir daha çıkmıyor.
+- **Daha anlaşılır uyarı:** Ekran bulunamadığında uyarı artık ekran takılı ama siyah kalıyorsa ne yapacağını da söylüyor: *Ayarlar*'dan hata raporu oluştur ve bize gönder. *Ayarlar*'da raporu nereye göndereceğin de yazıyor (contact@hydrabon.com ya da Discord'umuz). Rapor da artık daha ayrıntılı, böylece senden ek bilgi istememiz nadiren gerekecek.
 
 **CabinPlay 1.2.0 ya da daha yenisini mi kullanıyorsun?** Güncelleme kendiliğinden gelir, oyunu kapattığında kurulur. Daha eski bir sürümdeysen oyunu kapat, aşağıdan **CabinPlay-Setup-{version}.exe**'yi indir ve çalıştır.""",
     "de": """### Neu in {version}
 
-- **Werkstatt im Volvo 9700 repariert:** Im Doppeldecker Volvo 9700 aus dem Coaches-DLC geht der Bildschirm für Innenausstattung in der Werkstatt nicht mehr kaputt, CabinPlays Bildschirme und das Zubehör des Spiels lassen sich wieder einbauen. Der Blick die Treppe hinauf ins Oberdeck ist entfernt (das Spiel zeichnet das Oberdeck vom Fahrersitz aus ohnehin nicht); die Ansicht vom Beifahrersitz und der Fahrgast-Fernseher bleiben. In den Lkw und den anderen Bussen ändert sich nichts.
+- **Der Bildschirm läuft auf mehr PCs:** Auf manchen PCs blieb der CabinPlay-Bildschirm schwarz, und die App meldete, es sei kein Bildschirm eingebaut, obwohl er es war. Jetzt funktioniert er auch dort, samt Steuermodus und Karte des Spiels.
+- **Kein schwarzer Bildschirm nach langem Laden:** Wenn das Spiel länger brauchte, um die Welt zu laden, beendete sich CabinPlay, und der Bildschirm blieb schwarz, bis du `Ctrl+Alt+C` gedrückt hast. Jetzt wartet es auf das Spiel.
+- **Einmal gezeigt, wie man den Bildschirm bedient:** Ein Fenster auf dem Startbildschirm zeigt die Tasten für den Steuermodus (`Ctrl+Alt+C`), mit dem du den Bildschirm im Spiel mit Maus und Tastatur bedienst. Ein Klick auf *Verstanden*, und es kommt nicht wieder.
+- **Klarerer Hinweis:** Wird kein Bildschirm gefunden, sagt der Hinweis jetzt auch, was zu tun ist, wenn er eingebaut ist, aber schwarz bleibt: In den *Einstellungen* einen Fehlerbericht erstellen und an uns senden. Die *Einstellungen* sagen jetzt auch, wohin (contact@hydrabon.com oder unser Discord), und der Bericht enthält mehr Details, sodass wir selten nachfragen müssen.
 
 **Du nutzt CabinPlay 1.2.0 oder neuer?** Das Update kommt von selbst und wird beim Schließen des Spiels installiert. Ältere Version? Schließe das Spiel, lade unten **CabinPlay-Setup-{version}.exe** herunter und starte es.""",
     "pl": """### Co nowego w {version}
 
-- **Naprawiony warsztat w Volvo 9700:** w piętrowym Volvo 9700 z DLC Coaches ekran wyposażenia wnętrza w warsztacie już się nie psuje, więc ekrany CabinPlay i akcesoria z gry znowu da się zamontować. Usunięto widok po schodach na górny pokład (gra i tak nie rysuje górnego pokładu z miejsca kierowcy); widok z fotela pasażera i telewizor dla pasażerów zostają. W ciężarówkach i pozostałych autobusach nic się nie zmienia.
+- **Ekran działa na większej liczbie komputerów:** na niektórych komputerach ekran CabinPlay pozostawał czarny, a aplikacja twierdziła, że nie ma zamontowanego ekranu, choć był. Teraz działa i tam, razem z trybem sterowania i mapą z gry.
+- **Koniec z czarnym ekranem po długim wczytywaniu:** gdy gra długo wczytywała świat, CabinPlay zamykał się, a ekran pozostawał czarny do naciśnięcia `Ctrl+Alt+C`. Teraz czeka na grę.
+- **Jednorazowa podpowiedź, jak obsługiwać ekran:** okno na ekranie głównym pokazuje klawisze trybu sterowania (`Ctrl+Alt+C`), dzięki któremu obsłużysz ekran myszą i klawiaturą z poziomu gry. Kliknij *Rozumiem* i więcej się nie pojawi.
+- **Jaśniejszy komunikat:** gdy ekran nie zostanie znaleziony, komunikat mówi teraz też, co zrobić, jeśli ekran jest zamontowany, ale pozostaje czarny: utwórz raport o błędzie w *Ustawieniach* i wyślij go nam. *Ustawienia* podają teraz, dokąd go wysłać (contact@hydrabon.com lub nasz Discord), a raport zawiera więcej szczegółów, więc rzadko będziemy prosić o coś więcej.
 
 **Masz CabinPlay 1.2.0 lub nowszy?** Aktualizacja przyjdzie sama i zainstaluje się po zamknięciu gry. Starsza wersja? Zamknij grę, pobierz poniżej **CabinPlay-Setup-{version}.exe** i uruchom go.""",
     "fr": """### Nouveautés de la version {version}
 
-- **Atelier du Volvo 9700 réparé :** dans l'autocar à étage Volvo 9700 du DLC Coaches, l'écran des accessoires intérieurs de l'atelier ne se casse plus, on peut de nouveau y installer les écrans de CabinPlay et les accessoires du jeu. La vue en haut de l'escalier vers l'étage est retirée (le jeu ne dessine de toute façon pas l'étage depuis le siège du conducteur) ; la vue du siège passager et la télé des passagers restent. Rien ne change dans les camions ni dans les autres autocars.
+- **L'écran fonctionne sur plus de PC :** sur certains PC, l'écran de CabinPlay restait noir et l'app disait qu'aucun écran n'était installé, alors qu'il l'était. Il fonctionne maintenant là aussi, mode contrôle et carte du jeu compris.
+- **Plus d'écran noir après un long chargement :** quand le jeu mettait du temps à charger le monde, CabinPlay se fermait et l'écran restait noir jusqu'à ce que vous appuyiez sur `Ctrl+Alt+C`. Il attend maintenant le jeu.
+- **Comment utiliser l'écran, montré une fois :** une fenêtre sur l'écran d'accueil indique les touches du mode contrôle (`Ctrl+Alt+C`), pour utiliser l'écran à la souris et au clavier depuis le jeu. Cliquez sur *Compris* et elle ne revient plus.
+- **Message plus clair :** quand aucun écran n'est trouvé, le message dit maintenant aussi quoi faire si l'écran est installé mais reste noir : créez un rapport d'erreur dans *Réglages* et envoyez-le-nous. *Réglages* indique maintenant où l'envoyer (contact@hydrabon.com ou notre Discord), et le rapport est plus détaillé, si bien que nous aurons rarement besoin de vous en demander plus.
 
 **Vous utilisez CabinPlay 1.2.0 ou plus récent ?** La mise à jour arrive toute seule et s'installe à la fermeture du jeu. Version plus ancienne ? Fermez le jeu, téléchargez **CabinPlay-Setup-{version}.exe** ci-dessous et lancez-le.""",
     "es": """### Novedades de la {version}
 
-- **Taller del Volvo 9700 arreglado:** en el autocar de dos pisos Volvo 9700 del DLC Coaches, la pantalla de accesorios interiores del taller ya no se rompe, así que las pantallas de CabinPlay y los accesorios del juego se pueden volver a montar. Se ha quitado la vista subiendo la escalera al piso de arriba (el juego no dibuja el piso de arriba desde el asiento del conductor); la vista del asiento del pasajero y la tele de los pasajeros se quedan. En los camiones y los otros autocares no cambia nada.
+- **La pantalla funciona en más PC:** en algunos PC la pantalla de CabinPlay se quedaba en negro y la app decía que no había ninguna pantalla montada, aunque sí la había. Ahora también funciona ahí, con el modo de control y el mapa del juego.
+- **Se acabó la pantalla negra tras una carga larga:** cuando el juego tardaba en cargar el mundo, CabinPlay se cerraba y la pantalla se quedaba en negro hasta pulsar `Ctrl+Alt+C`. Ahora espera al juego.
+- **Cómo usar la pantalla, una sola vez:** una ventana en la pantalla de inicio muestra las teclas del modo de control (`Ctrl+Alt+C`), con el que usas la pantalla con el ratón y el teclado desde el juego. Pulsa *Entendido* y no vuelve a salir.
+- **Aviso más claro:** cuando no se encuentra la pantalla, el aviso ahora también dice qué hacer si está montada pero se queda en negro: crea un informe de error en *Ajustes* y envíanoslo. *Ajustes* ahora indica adónde enviarlo (contact@hydrabon.com o nuestro Discord), y el informe trae más detalle, así que rara vez tendremos que pedirte más.
 
 **¿Usas CabinPlay 1.2.0 o posterior?** La actualización llega sola y se instala al cerrar el juego. ¿Una versión anterior? Cierra el juego, descarga **CabinPlay-Setup-{version}.exe** abajo y ejecútalo.""",
     "ru": """### Что нового в {version}
 
-- **Исправлена мастерская в Volvo 9700:** в двухэтажном Volvo 9700 из DLC Coaches экран внутренних аксессуаров в мастерской больше не ломается, и экраны CabinPlay и аксессуары самой игры снова можно установить. Убран вид вверх по лестнице на второй этаж (игра всё равно не рисует второй этаж с места водителя); вид с пассажирского сиденья и телевизор для пассажиров остаются. В грузовиках и других автобусах ничего не меняется.
+- **Экран работает на большем числе ПК:** на некоторых ПК экран CabinPlay оставался чёрным, а приложение сообщало, что экран не установлен, хотя он был. Теперь он работает и там, вместе с режимом управления и картой игры.
+- **Больше никакого чёрного экрана после долгой загрузки:** когда игра долго загружала мир, CabinPlay закрывался, и экран оставался чёрным, пока вы не нажимали `Ctrl+Alt+C`. Теперь он ждёт игру.
+- **Один раз показано, как пользоваться экраном:** окно на главном экране показывает клавиши режима управления (`Ctrl+Alt+C`), в котором экраном можно пользоваться мышью и клавиатурой прямо из игры. Нажмите *Понятно* — и оно больше не появится.
+- **Понятнее уведомление:** если экран не найден, уведомление теперь говорит и о том, что делать, если экран установлен, но остаётся чёрным: создайте отчёт об ошибке в *Настройках* и отправьте его нам. В *Настройках* теперь написано, куда его отправить (contact@hydrabon.com или наш Discord), а отчёт стал подробнее, так что просить у вас что-то ещё придётся редко.
 
 **Пользуетесь CabinPlay 1.2.0 или новее?** Обновление придёт само и установится, когда вы закроете игру. Более старая версия? Закройте игру, скачайте ниже **CabinPlay-Setup-{version}.exe** и запустите.""",
 }

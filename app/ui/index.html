@@ -313,6 +313,18 @@
   </div>
 </div>
 
+<!-- Once per install: how to use the screen from inside the game, with control mode's key. It
+     waits on the home screen until "Got it" is clicked; while control mode is on it says so and
+     asks for that click (layoutControlTip in shell.js). -->
+<div id="control-tip" hidden>
+  <div class="tip-box">
+    <div id="tip-icon"><svg viewBox="0 0 24 24"><path id="tip-icon-path"/></svg></div>
+    <div id="tip-title"></div>
+    <div id="tip-sub"></div>
+    <button id="tip-ok" data-i18n="ctlTipOk"></button>
+  </div>
+</div>
+
 <script src="i18n.js"></script>
 <script src="apps.js"></script>
 <script src="places.js"></script>

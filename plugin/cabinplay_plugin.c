@@ -20,8 +20,10 @@
 #define _WIN32_WINNT 0x0601
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_3.h>
 #include <dinput.h>
 #include <dxgi1_2.h>
+#include <tlhelp32.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -43,6 +45,11 @@ _Static_assert(offsetof(cabinplay_vehicle_t, job_market) == 536, "vehicle layout
 _Static_assert(offsetof(cabinplay_vehicle_t, source_city_id) == 568, "vehicle layout");
 _Static_assert(offsetof(cabinplay_vehicle_t, position_x) == 632, "vehicle layout");
 _Static_assert(sizeof(cabinplay_vehicle_t) == 656, "vehicle size");
+/* CreateTexture2D1's description starts with CreateTexture2D's (see hk_CreateTexture2D1). */
+_Static_assert(offsetof(D3D11_TEXTURE2D_DESC1, MiscFlags) == offsetof(D3D11_TEXTURE2D_DESC, MiscFlags),
+               "texture description layout");
+
+static const IID IID_ID3D11Device3_ = {0xa05c8c37, 0xd2c6, 0x4732, {0xb3, 0xa0, 0x9c, 0xe0, 0xb0, 0xdc, 0x9a, 0xe6}};
 
 /* Where the plugin and the app leave each other their locations. */
 #define REGISTRY_KEY L"Software\\CabinPlay"
@@ -63,7 +70,8 @@ typedef struct entry {
     int kind;
     ID3D11Texture2D *tex;          /* strong reference */
     ID3D11ShaderResourceView *srv; /* navigation targets only */
-    ID3D11Device *dev;             /* identity only, not referenced */
+    ID3D11Device *dev;             /* the interface it was created through, not referenced */
+    void *dev_id;                  /* that device's COM identity (see device_identity) */
     UINT width, height, mips;
     DXGI_FORMAT format;
     int family;
@@ -72,6 +80,7 @@ typedef struct entry {
     unsigned born_frame;
     int attempts;
     unsigned serial;               /* confirmation order, newest is highest */
+    uint8_t probe[4];              /* screen: top-left pixel at the last read-back, for the log */
 } entry_t;
 
 typedef struct video {
@@ -80,7 +89,20 @@ typedef struct video {
     ID3D11ShaderResourceView *srv;
     ID3D11RenderTargetView *rtv;
     int srgb;
+    unsigned gen;     /* g_frame_gen of the frame it holds (control-mode copy, see foreign_present), or 0 */
+    unsigned map_gen; /* or g_overlay_gen of the screen with the map it holds, or 0 */
+    int filled;       /* holds a picture at all */
 } video_t;
+
+/* The screen read back from the device that holds it, one frame late (see foreign_capture). */
+typedef struct readback {
+    ID3D11Device *dev;
+    ID3D11Device *failed_dev; /* staging textures could not be made there: plain frame only */
+    ID3D11Texture2D *staging[2];
+    DXGI_FORMAT format;
+    unsigned seq[2]; /* order of the copy waiting in each, 0 when empty */
+    unsigned counter;
+} readback_t;
 
 /* Everything needed to draw one textured rectangle. */
 typedef struct gfx {
@@ -98,6 +120,7 @@ typedef struct gfx {
     ID3D11ShaderResourceView *notice_srv;
     ID3D11Texture2D *freeze_tex; /* the game's picture as control mode opened (see draw_overlay) */
     ID3D11ShaderResourceView *freeze_srv;
+    unsigned frame_gen; /* g_frame_gen of the frame in frame_tex */
     int failed;
 } gfx_t;
 
@@ -112,6 +135,8 @@ typedef struct shader_consts {
 
 typedef HRESULT(STDMETHODCALLTYPE *create_texture2d_fn)(ID3D11Device *, const D3D11_TEXTURE2D_DESC *,
                                                         const D3D11_SUBRESOURCE_DATA *, ID3D11Texture2D **);
+typedef HRESULT(STDMETHODCALLTYPE *create_texture2d1_fn)(ID3D11Device3 *, const D3D11_TEXTURE2D_DESC1 *,
+                                                         const D3D11_SUBRESOURCE_DATA *, ID3D11Texture2D1 **);
 typedef HRESULT(STDMETHODCALLTYPE *present_fn)(IDXGISwapChain *, UINT, UINT);
 typedef HRESULT(STDMETHODCALLTYPE *present1_fn)(IDXGISwapChain1 *, UINT, UINT, const DXGI_PRESENT_PARAMETERS *);
 typedef HRESULT(STDMETHODCALLTYPE *di_state_fn)(void *, DWORD, LPVOID);
@@ -128,6 +153,7 @@ static FILE *g_log;
 static int g_log_lines;
 
 static create_texture2d_fn o_CreateTexture2D;
+static create_texture2d1_fn o_CreateTexture2D1; /* Direct3D 11.3; may stay unhooked */
 static present_fn o_Present;
 static present1_fn o_Present1;
 static di_state_fn o_di_state[2];
@@ -135,7 +161,10 @@ static di_data_fn o_di_data[2];
 
 static entry_t g_entries[MAX_ENTRIES];
 static video_t g_video[FAMILY_COUNT];
-static gfx_t g_gfx;
+static gfx_t g_gfx;   /* on the device that presents the game's picture */
+static gfx_t g_gfx_t; /* on the device that holds the screen, when that is another one */
+static video_t g_video_p[FAMILY_COUNT]; /* the screen on the presenting device, for control mode */
+static readback_t g_readback;
 static unsigned g_frame_no;
 static unsigned g_serial;
 static int g_targets_dirty;
@@ -150,7 +179,7 @@ static int32_t g_last_sequence = -1;
 static int g_have_frame;
 static int g_blanked;
 static int g_app_gone; /* the companion's heartbeat stopped; logged once until it comes back */
-static int g_frame_tex_stale = 1;
+static unsigned g_frame_gen = 1; /* bumped for each new frame; 0 never names one */
 static uint8_t *g_frame;      /* BGRA, CABINPLAY_FRAME_BYTES */
 static uint8_t *g_frame_rgba; /* same frame with R and B swapped, built on demand */
 static uint8_t *g_black;      /* what the screen shows with the ignition off */
@@ -236,14 +265,20 @@ static void logf_(const char *fmt, ...)
 {
     if (!g_log || g_log_lines > 4000)
         return;
+    /* one write per line: lines come from several threads */
+    char line[2048];
     SYSTEMTIME st;
     GetLocalTime(&st);
-    fprintf(g_log, "%02d:%02d:%02d.%03d ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    int n = snprintf(line, sizeof(line), "%02d:%02d:%02d.%03d ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
     va_list ap;
     va_start(ap, fmt);
-    vfprintf(g_log, fmt, ap);
+    int m = vsnprintf(line + n, sizeof(line) - n - 1, fmt, ap);
     va_end(ap);
-    fputc('\n', g_log);
+    size_t len = m < 0 ? (size_t)n : (size_t)n + (size_t)m;
+    if (len > sizeof(line) - 2)
+        len = sizeof(line) - 2;
+    line[len++] = '\n';
+    fwrite(line, 1, len, g_log);
     fflush(g_log);
     g_log_lines++;
 }
@@ -388,6 +423,183 @@ static int pixels_have_marker(int family, const uint8_t *data, UINT pitch, UINT 
     return 1;
 }
 
+/* ------------------------------------------------------------------ screen search, for the log */
+
+/* When a player's screen stays black, plugin.log has to say why: the screen's texture never
+ * came through CreateTexture2D, came with other pixels, or came at a size or in a format the
+ * search does not take. Counted on whatever thread creates textures; detail lines are capped. */
+static volatile LONG g_diag_calls;      /* CreateTexture2D calls */
+static volatile LONG g_diag_calls1;     /* CreateTexture2D1 calls (Direct3D 11.3) */
+static volatile LONG g_diag_candidates; /* screen-sized, in a format the search takes */
+static volatile LONG g_diag_marked;     /* of them, with the marker in their initial data */
+static volatile LONG g_diag_unmarked;   /* of them, with other initial data */
+static volatile LONG g_diag_empty;      /* of them, created empty: read back later */
+static volatile LONG g_diag_rejected;   /* read back later, no marker */
+static volatile LONG g_diag_found;      /* screen textures taken */
+static volatile LONG g_diag_dropped;    /* candidates let go unread: no room to keep them */
+static volatile LONG g_diag_odd;        /* the marker in a texture the search does not take */
+static volatile LONG g_diag_foreign;    /* screen textures taken on a device that does not present */
+static volatile LONG g_diag_dark_lines, g_diag_odd_lines, g_diag_cand_lines;
+static void *volatile g_present_dev;    /* identity of the device the game's picture is presented with */
+static volatile DWORD g_game_thread;    /* the thread the telemetry's frame end runs on */
+static volatile LONG g_game_frames;     /* telemetry frame ends so far */
+static LONG g_game_frames_at_control;   /* at control mode on */
+static LONG g_diag_shown[5];            /* candidates, found, rejected, odd, unmarked at the last summary */
+static ULONGLONG g_diag_last;           /* when the last summary was written */
+static volatile ULONGLONG g_diag_due;   /* a summary owed after a vehicle loaded, or 0 */
+
+#define DIAG_LINES_MAX 8
+#define DIAG_CANDIDATE_LINES_MAX 24 /* until the first vehicle; each vehicle after it allows a few more */
+#define DIAG_CANDIDATE_LINES_PER_VEHICLE 12
+#define DIAG_CANDIDATE_LINES_TOTAL 72
+#define DIAG_PERIODIC_MAX 20        /* "so far" summaries; the log keeps 4000 lines in all */
+static LONG g_diag_cand_allowed = DIAG_CANDIDATE_LINES_MAX;
+static int g_diag_periodic;
+
+/* COM identity of a device: one object answers IUnknown with the same pointer whichever of its
+ * interfaces is asked, while the interface pointers themselves may differ. */
+static void *device_identity(ID3D11Device *dev)
+{
+    IUnknown *u = NULL;
+    if (!dev || FAILED(ID3D11Device_QueryInterface(dev, &IID_IUnknown, (void **)&u)) || !u)
+        return dev;
+    IUnknown_Release(u);
+    return u;
+}
+
+/* The same for the devices seen every frame, from the render thread only: no COM call per
+ * frame. Two slots: the picture's device and the one holding the screen, if another. */
+static void *render_identity(ID3D11Device *dev)
+{
+    static ID3D11Device *seen[2];
+    static void *id[2];
+    static int next;
+    for (int i = 0; i < 2; i++)
+        if (seen[i] == dev && dev)
+            return id[i];
+    seen[next] = dev;
+    id[next] = device_identity(dev);
+    void *r = id[next];
+    next ^= 1;
+    return r;
+}
+
+/* Where a texture's device stands to the game's picture, for the log. */
+static const char *device_relation(void *id)
+{
+    void *present = g_present_dev;
+    return !present ? "before the first picture" : id == present ? "the picture's device" : "ANOTHER device";
+}
+
+/* Near-black but not the marker: what the screen's texture would look like if something
+ * changed its colour on the way. Other textures of the screen's size are only counted. */
+static int diag_dark(const uint8_t *p)
+{
+    return p[0] <= 0x30 && p[1] <= 0x30 && p[2] <= 0x30;
+}
+
+static void diag_summary(const char *why)
+{
+    LONG now[5] = {g_diag_candidates, g_diag_found, g_diag_rejected, g_diag_odd, g_diag_unmarked};
+    memcpy(g_diag_shown, now, sizeof(now));
+    g_diag_last = GetTickCount64();
+    /* still waiting to be read back, on the picture's device or another one (a racy read is fine here) */
+    int waiting_here = 0, waiting_elsewhere = 0;
+    void *present = g_present_dev;
+    for (int i = 0; i < MAX_ENTRIES; i++)
+        if (g_entries[i].state == STATE_PENDING && g_entries[i].kind == KIND_SCREEN) {
+            if (g_entries[i].dev_id == present)
+                waiting_here++;
+            else
+                waiting_elsewhere++;
+        }
+    logf_("screen search (%s): %ld + %ld texture calls (CreateTexture2D + CreateTexture2D1), %ld screen-sized "
+          "(%ld with the marker, %ld with other pixels, %ld filled later, %ld of those without the marker, "
+          "%ld let go unread, %d waiting on the picture's device, %d waiting on another), %ld screen texture(s) "
+          "taken (%ld on another device), %ld marker-coloured texture(s) not taken",
+          why, g_diag_calls, g_diag_calls1, now[0], g_diag_marked, now[4], g_diag_empty, now[2], g_diag_dropped,
+          waiting_here, waiting_elsewhere, now[1], g_diag_foreign, now[3]);
+}
+
+/* Other code loaded into the game that may stand between it and Direct3D: overlays, recorders,
+ * ReShade, a d3d11.dll or dxgi.dll of its own. Such a thing presented the game's picture with a
+ * device of its own on a player's PC (2026-12-16), and only asking him could have told. Lists
+ * every module from outside Windows and the game's own folder, and proxies inside that folder. */
+static int g_modules_logged;
+static volatile LONG g_modules_wanted; /* set by diag_tick; on_present starts modules_thread */
+
+static void log_other_modules(void)
+{
+    g_modules_logged = 1;
+    wchar_t windir[MAX_PATH], gamedir[MAX_PATH];
+    UINT wn = GetWindowsDirectoryW(windir, MAX_PATH);
+    DWORD gn = GetModuleFileNameW(NULL, gamedir, MAX_PATH);
+    if (!wn || wn >= MAX_PATH || !gn || gn >= MAX_PATH)
+        return;
+    wchar_t *slash = wcsrchr(gamedir, L'\\');
+    if (slash)
+        slash[1] = 0;
+    size_t gl = wcslen(gamedir);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+        return;
+    static const wchar_t *const proxies[] = {L"d3d11.dll", L"dxgi.dll", L"d3d9.dll", L"d3d12.dll", L"dinput8.dll",
+                                             L"version.dll", L"winmm.dll", L"opengl32.dll"};
+    char line[1600];
+    size_t used = 0;
+    int count = 0;
+    MODULEENTRY32W m;
+    m.dwSize = sizeof(m);
+    for (BOOL ok = Module32FirstW(snap, &m); ok; ok = Module32NextW(snap, &m)) {
+        if ((!_wcsnicmp(m.szExePath, windir, wn) && m.szExePath[wn] == L'\\') || m.hModule == g_module)
+            continue;
+        if (!_wcsnicmp(m.szExePath, gamedir, gl) && !wcschr(m.szExePath + gl, L'\\')) {
+            int proxy = 0;
+            for (size_t i = 0; i < sizeof(proxies) / sizeof(proxies[0]); i++)
+                proxy |= !_wcsicmp(m.szModule, proxies[i]);
+            if (!proxy)
+                continue; /* the game's own */
+        }
+        char path[MAX_PATH * 2];
+        if (!WideCharToMultiByte(CP_UTF8, 0, m.szExePath, -1, path, sizeof(path), NULL, NULL))
+            continue;
+        int n = snprintf(line + used, sizeof(line) - used, "%s%s", count ? "; " : "", path);
+        if (n < 0 || (size_t)n >= sizeof(line) - used) {
+            line[used] = 0; /* without the path that did not fit */
+            logf_("other modules in the game: %s", line);
+            used = 0;
+            count = 0;
+            n = snprintf(line, sizeof(line), "%s", path);
+            if (n < 0 || (size_t)n >= sizeof(line))
+                continue;
+        }
+        used += (size_t)n;
+        count++;
+    }
+    CloseHandle(snap);
+    logf_("other modules in the game: %s", count ? line : "none");
+}
+
+/* From the render thread: a summary once a vehicle has had time to load, then whenever
+ * something changed, at most once a minute and DIAG_PERIODIC_MAX times. */
+static void diag_tick(void)
+{
+    ULONGLONG now = GetTickCount64();
+    ULONGLONG due = g_diag_due;
+    if (due && now >= due) {
+        g_diag_due = 0;
+        diag_summary("vehicle loaded");
+        if (!g_modules_logged)
+            g_modules_wanted = 1;
+        return;
+    }
+    LONG cur[5] = {g_diag_candidates, g_diag_found, g_diag_rejected, g_diag_odd, g_diag_unmarked};
+    if (g_diag_periodic < DIAG_PERIODIC_MAX && now - g_diag_last >= 60000 && memcmp(cur, g_diag_shown, sizeof(cur))) {
+        g_diag_periodic++;
+        diag_summary("so far");
+    }
+}
+
 /* The navigation UI (ui/dashboard/cabinplay_nav.sii in the .scs) paints a strip down its
  * right edge: green in the upper half, magenta in the lower half. Both colours read the
  * same in BGRA and RGBA, and the comparison survives gamma conversion.
@@ -436,8 +648,15 @@ static void confirm_entry(entry_t *e, int keep)
     e->state = STATE_TARGET;
     e->serial = ++g_serial;
     g_targets_dirty = 1;
-    logf_("%s texture found: %ux%u, %u mips, format %d%s", e->kind == KIND_NAV ? "navigation" : "screen", e->width,
-          e->height, e->mips, (int)e->format, e->flip_v ? ", bottom-up" : "");
+    int elsewhere = g_present_dev && e->dev_id != g_present_dev;
+    if (e->kind == KIND_SCREEN) {
+        InterlockedIncrement(&g_diag_found);
+        if (elsewhere)
+            InterlockedIncrement(&g_diag_foreign);
+    }
+    logf_("%s texture found: %ux%u, %u mips, format %d%s%s", e->kind == KIND_NAV ? "navigation" : "screen", e->width,
+          e->height, e->mips, (int)e->format, e->flip_v ? ", bottom-up" : "",
+          elsewhere ? ", on another device than the picture's" : "");
     for (;;) {
         int count = 0;
         entry_t *oldest = NULL;
@@ -459,12 +678,18 @@ static void track_texture(ID3D11Device *dev, ID3D11Texture2D *tex, int kind, int
 {
     D3D11_TEXTURE2D_DESC d;
     ID3D11Texture2D_GetDesc(tex, &d); /* resolves MipLevels == 0 */
+    void *dev_id = device_identity(dev);
 
     EnterCriticalSection(&g_lock);
     entry_t *slot = NULL, *oldest = NULL;
     int same_kind_pending = 0;
     for (int i = 0; i < MAX_ENTRIES; i++) {
         entry_t *e = &g_entries[i];
+        if (e->state != STATE_FREE && e->tex == tex) {
+            /* already kept: CreateTexture2D and CreateTexture2D1 may call each other */
+            LeaveCriticalSection(&g_lock);
+            return;
+        }
         if (e->state == STATE_FREE) {
             if (!slot)
                 slot = e;
@@ -478,14 +703,19 @@ static void track_texture(ID3D11Device *dev, ID3D11Texture2D *tex, int kind, int
     }
     /* Unrelated render targets of the same size must not pile up. */
     if (oldest && (!slot || (kind == KIND_NAV && same_kind_pending >= MAX_NAV_PENDING))) {
+        if (kind == KIND_SCREEN)
+            InterlockedIncrement(&g_diag_dropped); /* the older one was never read back */
         release_entry(oldest);
         slot = oldest;
     }
+    if (!slot && kind == KIND_SCREEN)
+        InterlockedIncrement(&g_diag_dropped);
     if (slot) {
         ID3D11Texture2D_AddRef(tex);
         slot->tex = tex;
         slot->kind = kind;
         slot->dev = dev;
+        slot->dev_id = dev_id;
         slot->width = d.Width;
         slot->height = d.Height;
         slot->mips = d.MipLevels;
@@ -525,6 +755,7 @@ static int scan_texture(ID3D11Device *dev, ID3D11DeviceContext *ctx, entry_t *e)
     if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &m))) {
         if (e->kind == KIND_SCREEN) {
             found = pixels_have_marker(e->family, (const uint8_t *)m.pData, m.RowPitch, e->width, e->height);
+            memcpy(e->probe, m.pData, 4);
         } else {
             int orientation = nav_marker_orientation((const uint8_t *)m.pData, m.RowPitch);
             found = orientation != 0;
@@ -584,7 +815,7 @@ static int fetch_frame(void)
             memcpy(g_frame, g_black, CABINPLAY_FRAME_BYTES);
             g_blanked = 1;
             g_frame_rgba_valid = 0;
-            g_frame_tex_stale = 1;
+            g_frame_gen++;
             g_last_sequence = -1;
             return 1;
         }
@@ -612,7 +843,7 @@ static int fetch_frame(void)
     g_have_frame = 1;
     g_blanked = 0;
     g_frame_rgba_valid = 0;
-    g_frame_tex_stale = 1;
+    g_frame_gen++;
     return 1;
 }
 
@@ -627,9 +858,10 @@ static void release_video(video_t *v)
     memset(v, 0, sizeof(*v));
 }
 
-static int ensure_video(ID3D11Device *dev, int family)
+/* The video texture of a family in `set` (g_video, or g_video_p for control mode), on dev. */
+static int ensure_video_in(video_t *set, ID3D11Device *dev, int family)
 {
-    video_t *v = &g_video[family];
+    video_t *v = &set[family];
     if (v->tex && v->dev == dev)
         return 1;
     release_video(v);
@@ -670,6 +902,20 @@ static int ensure_video(ID3D11Device *dev, int family)
     }
     v->dev = dev;
     return 1;
+}
+
+static int ensure_video(ID3D11Device *dev, int family)
+{
+    return ensure_video_in(g_video, dev, family);
+}
+
+static void release_readback(void)
+{
+    readback_t *r = &g_readback;
+    for (int i = 0; i < 2; i++)
+        if (r->staging[i])
+            ID3D11Texture2D_Release(r->staging[i]);
+    memset(r, 0, sizeof(*r));
 }
 
 static const uint8_t *frame_for_family(int family)
@@ -731,14 +977,14 @@ static const char SHADER_SOURCE[] =
     "  return float4(c, a);\n"
     "}\n";
 
-static void release_gfx(void)
+static void release_gfx_of(gfx_t *g)
 {
-    gfx_t *g = &g_gfx;
     if (g->freeze_srv) ID3D11ShaderResourceView_Release(g->freeze_srv);
     if (g->freeze_tex) ID3D11Texture2D_Release(g->freeze_tex);
     if (g->notice_srv) ID3D11ShaderResourceView_Release(g->notice_srv);
     if (g->notice_tex) ID3D11Texture2D_Release(g->notice_tex);
-    g_notice_sequence = -1;
+    if (g == &g_gfx)
+        g_notice_sequence = -1;
     if (g->frame_srv) ID3D11ShaderResourceView_Release(g->frame_srv);
     if (g->frame_tex) ID3D11Texture2D_Release(g->frame_tex);
     if (g->depth) ID3D11DepthStencilState_Release(g->depth);
@@ -748,19 +994,22 @@ static void release_gfx(void)
     if (g->cb) ID3D11Buffer_Release(g->cb);
     if (g->ps) ID3D11PixelShader_Release(g->ps);
     if (g->vs) ID3D11VertexShader_Release(g->vs);
-    memset(g, 0, sizeof(*g));
-    g_frame_tex_stale = 1;
+    memset(g, 0, sizeof(*g)); /* frame_gen 0: the frame is uploaded again */
+}
+
+static void release_gfx(void)
+{
+    release_gfx_of(&g_gfx);
 }
 
 typedef HRESULT(WINAPI *d3dcompile_fn)(LPCVOID, SIZE_T, LPCSTR, const void *, void *, LPCSTR, LPCSTR, UINT, UINT,
                                        ID3D10Blob **, ID3D10Blob **);
 
-static int ensure_gfx(ID3D11Device *dev)
+static int ensure_gfx_of(gfx_t *g, ID3D11Device *dev)
 {
-    gfx_t *g = &g_gfx;
     if (g->dev == dev)
         return !g->failed;
-    release_gfx();
+    release_gfx_of(g);
     g->dev = dev;
     g->failed = 1;
 
@@ -855,6 +1104,11 @@ static int ensure_gfx(ID3D11Device *dev)
     return ok;
 }
 
+static int ensure_gfx(ID3D11Device *dev)
+{
+    return ensure_gfx_of(&g_gfx, dev);
+}
+
 /* The game caches pipeline state, so everything touched here is put back afterwards. */
 typedef struct saved_state {
     ID3D11RenderTargetView *rtv[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
@@ -937,11 +1191,10 @@ static void restore_state(ID3D11DeviceContext *ctx, saved_state_t *s)
 }
 
 /* Draws one rectangle covering the viewport. */
-static void draw_rect(ID3D11DeviceContext *ctx, ID3D11RenderTargetView *rtv, float x, float y, float w, float h,
-                      ID3D11ShaderResourceView *t0, ID3D11ShaderResourceView *t1, const shader_consts_t *consts,
-                      int blend)
+static void draw_rect_with(gfx_t *g, ID3D11DeviceContext *ctx, ID3D11RenderTargetView *rtv, float x, float y,
+                           float w, float h, ID3D11ShaderResourceView *t0, ID3D11ShaderResourceView *t1,
+                           const shader_consts_t *consts, int blend)
 {
-    gfx_t *g = &g_gfx;
     saved_state_t saved;
     save_state(ctx, &saved);
 
@@ -967,6 +1220,13 @@ static void draw_rect(ID3D11DeviceContext *ctx, ID3D11RenderTargetView *rtv, flo
     ID3D11DeviceContext_Draw(ctx, 3, 0);
 
     restore_state(ctx, &saved);
+}
+
+static void draw_rect(ID3D11DeviceContext *ctx, ID3D11RenderTargetView *rtv, float x, float y, float w, float h,
+                      ID3D11ShaderResourceView *t0, ID3D11ShaderResourceView *t1, const shader_consts_t *consts,
+                      int blend)
+{
+    draw_rect_with(&g_gfx, ctx, rtv, x, y, w, h, t0, t1, consts, blend);
 }
 
 static int transfer_between(int source_linear, int target_wants_linear)
@@ -997,13 +1257,13 @@ static void nav_rects(float src[4], float dst[4])
 }
 
 /* Rebuilds the video texture from the app's frame with the map showing through. */
-static void composite_with_map(ID3D11DeviceContext *ctx, video_t *v, const entry_t *nav)
+/* g: the drawing resources on the device of v and nav; ctx: that device's context. */
+static void composite_with_map(gfx_t *g, ID3D11DeviceContext *ctx, video_t *v, const entry_t *nav)
 {
-    gfx_t *g = &g_gfx;
-    if (g_frame_tex_stale) {
+    if (g->frame_gen != g_frame_gen) {
         ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)g->frame_tex, 0, NULL, g_frame, CABINPLAY_WIDTH * 4,
                                               0);
-        g_frame_tex_stale = 0;
+        g->frame_gen = g_frame_gen;
     }
     shader_consts_t c;
     memset(&c, 0, sizeof(c));
@@ -1028,7 +1288,7 @@ static void composite_with_map(ID3D11DeviceContext *ctx, video_t *v, const entry
     c.key[0] = CABINPLAY_KEY_R / 255.0f;
     c.key[1] = CABINPLAY_KEY_G / 255.0f;
     c.key[2] = CABINPLAY_KEY_B / 255.0f;
-    draw_rect(ctx, v->rtv, 0, 0, CABINPLAY_WIDTH, CABINPLAY_HEIGHT, g->frame_srv, nav->srv, &c, 0);
+    draw_rect_with(g, ctx, v->rtv, 0, 0, CABINPLAY_WIDTH, CABINPLAY_HEIGHT, g->frame_srv, nav->srv, &c, 0);
 }
 
 static double now_ms(void)
@@ -1836,7 +2096,11 @@ static void set_control(int on)
         }
         memset(g_buttons, 0, sizeof(g_buttons));
         g_control = on;
+        if (on)
+            g_game_frames_at_control = g_game_frames;
         logf_("control mode %s", on ? "on" : "off");
+        if (!on)
+            logf_("game frames meanwhile (telemetry): %ld", g_game_frames - g_game_frames_at_control);
     }
     LeaveCriticalSection(&g_input_lock);
 }
@@ -2664,13 +2928,180 @@ static void update_control(int allowed)
     drive_pause();
 }
 
+/* With the screen's textures on another device than the one presenting the game's picture,
+ * control mode is drawn on the presenting device from a copy in memory: the app's frame as it
+ * is, or, with the map in it, the screen read back on the game's thread (foreign_capture) one
+ * frame late, so that neither waits for the GPU. Both sides run with g_lock held. */
+static int g_overlay_family = -1; /* the screen's family for control mode, or -1: none to draw */
+static int g_overlay_map;         /* g_overlay_pixels holds the screen with the map */
+static uint8_t *g_overlay_pixels; /* CABINPLAY_WIDTH x CABINPLAY_HEIGHT, 4 bytes each */
+static unsigned g_overlay_gen = 1;
+
+/* On the game's thread, with the context of the device that holds the screen. */
+static void foreign_capture(ID3D11DeviceContext *tctx, int family, int with_map)
+{
+    g_overlay_family = family;
+    video_t *v = &g_video[family];
+    readback_t *r = &g_readback;
+    if (!with_map || !v->tex || r->failed_dev == v->dev) {
+        g_overlay_map = 0;
+        r->seq[0] = r->seq[1] = 0;
+        return;
+    }
+    D3D11_TEXTURE2D_DESC vd;
+    ID3D11Texture2D_GetDesc(v->tex, &vd);
+    if (r->dev != v->dev || r->format != vd.Format) {
+        release_readback();
+        D3D11_TEXTURE2D_DESC d;
+        memset(&d, 0, sizeof(d));
+        d.Width = CABINPLAY_WIDTH;
+        d.Height = CABINPLAY_HEIGHT;
+        d.MipLevels = 1;
+        d.ArraySize = 1;
+        d.Format = vd.Format;
+        d.SampleDesc.Count = 1;
+        d.Usage = D3D11_USAGE_STAGING;
+        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        for (int i = 0; i < 2; i++)
+            if (FAILED(o_CreateTexture2D(v->dev, &d, NULL, &r->staging[i]))) {
+                release_readback();
+                r->failed_dev = v->dev;
+                logf_("control mode cannot copy the map from the screen's device: frame only");
+                g_overlay_map = 0;
+                return;
+            }
+        r->dev = v->dev;
+        r->format = vd.Format;
+    }
+    if (!g_overlay_pixels && !(g_overlay_pixels = (uint8_t *)malloc(CABINPLAY_FRAME_BYTES))) {
+        g_overlay_map = 0;
+        return;
+    }
+    /* the copies the GPU is done with, older first (the newer one wins); then a new copy into a free slot */
+    int order[2] = {0, 1};
+    if (r->seq[1] && (!r->seq[0] || r->seq[1] < r->seq[0]))
+        order[0] = 1, order[1] = 0;
+    for (int k = 0; k < 2; k++) {
+        int i = order[k];
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (!r->seq[i])
+            continue;
+        HRESULT hr = ID3D11DeviceContext_Map(tctx, (ID3D11Resource *)r->staging[i], 0, D3D11_MAP_READ,
+                                             D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+        if (FAILED(hr)) {
+            if (hr != DXGI_ERROR_WAS_STILL_DRAWING)
+                r->seq[i] = 0; /* lost: copy into it again */
+            continue;
+        }
+        for (UINT y = 0; y < CABINPLAY_HEIGHT; y++)
+            memcpy(g_overlay_pixels + (size_t)y * CABINPLAY_WIDTH * 4, (const uint8_t *)m.pData + (size_t)y * m.RowPitch,
+                   CABINPLAY_WIDTH * 4);
+        ID3D11DeviceContext_Unmap(tctx, (ID3D11Resource *)r->staging[i], 0);
+        r->seq[i] = 0;
+        g_overlay_map = 1;
+        if (!++g_overlay_gen)
+            g_overlay_gen = 1;
+    }
+    for (int i = 0; i < 2; i++)
+        if (!r->seq[i]) {
+            ID3D11DeviceContext_CopySubresourceRegion(tctx, (ID3D11Resource *)r->staging[i], 0, 0, 0, 0,
+                                                      (ID3D11Resource *)v->tex, 0, NULL);
+            r->seq[i] = ++r->counter ? r->counter : ++r->counter; /* never 0 */
+            /* hand the copy to the GPU now: nothing else may submit it before we look */
+            ID3D11DeviceContext_Flush(tctx);
+            break;
+        }
+}
+
+/* On the presenting side: control mode, drawn from foreign_capture's copy or the app's frame. */
+static void foreign_present(IDXGISwapChain *sc, ID3D11Device *dev, ID3D11DeviceContext *ctx)
+{
+    int family = g_overlay_family;
+    int overlay = g_control || overlay_shown() > 0 || cover_left() > 0;
+    if (family < 0 || !overlay) {
+        /* the next time control mode opens it starts afresh, not from an old picture */
+        for (int i = 0; i < FAMILY_COUNT; i++)
+            g_video_p[i].filled = 0, g_video_p[i].gen = 0, g_video_p[i].map_gen = 0;
+        g_overlay_map = 0;
+        return;
+    }
+    if (!ensure_gfx(dev) || !ensure_video_in(g_video_p, dev, family))
+        return;
+    video_t *p = &g_video_p[family];
+    int changed = 0;
+    if (g_overlay_map && g_overlay_pixels) {
+        if (p->map_gen != g_overlay_gen) {
+            ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)p->tex, 0, NULL, g_overlay_pixels,
+                                                  CABINPLAY_WIDTH * 4, 0);
+            p->map_gen = g_overlay_gen;
+            p->gen = 0;
+            changed = 1;
+        }
+    } else if (p->gen != g_frame_gen) {
+        ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)p->tex, 0, NULL, frame_for_family(family),
+                                              CABINPLAY_WIDTH * 4, 0);
+        p->gen = g_frame_gen;
+        p->map_gen = 0;
+        changed = 1;
+    }
+    if (changed) {
+        ID3D11DeviceContext_GenerateMips(ctx, p->srv);
+        p->filled = 1;
+    }
+    if (p->filled)
+        draw_overlay(sc, dev, ctx, p);
+}
+
 /* ------------------------------------------------------------------ per-frame work */
 
-/* Runs once per presented frame on the render thread, with g_lock held. */
-static void pump(IDXGISwapChain *sc, ID3D11Device *dev, ID3D11DeviceContext *ctx)
+/* Reads a texture that may be the screen or the map back, when its turn has come.
+ * dev and ctx are the device it was created on and that device's immediate context. */
+static void scan_pending(ID3D11Device *dev, ID3D11DeviceContext *ctx, entry_t *e)
 {
     static const unsigned screen_scan_age[] = {2, 30, 120, 600};
+    if (e->state == STATE_PENDING && e->kind == KIND_SCREEN &&
+        g_frame_no - e->born_frame >= screen_scan_age[e->attempts]) {
+        if (scan_texture(dev, ctx, e))
+            confirm_entry(e, MAX_SCREEN_TARGETS);
+        else if (++e->attempts == (int)(sizeof(screen_scan_age) / sizeof(screen_scan_age[0]))) {
+            InterlockedIncrement(&g_diag_rejected);
+            if (diag_dark(e->probe) && InterlockedIncrement(&g_diag_dark_lines) <= DIAG_LINES_MAX)
+                logf_("screen-sized texture filled later, dark but not the marker: %ux%u, format %d, "
+                      "top-left bytes %02x %02x %02x %02x",
+                      e->width, e->height, (int)e->format, e->probe[0], e->probe[1], e->probe[2], e->probe[3]);
+            release_entry(e);
+        }
+    } else if (e->state == STATE_PENDING && e->kind == KIND_NAV) {
+        /* The game only draws the map once a truck is on the road, so keep checking. */
+        unsigned interval = e->attempts < 4 ? 15u << e->attempts : 300u;
+        if (g_frame_no - e->born_frame >= interval) {
+            e->born_frame = g_frame_no;
+            if (e->attempts < 100)
+                e->attempts++;
+            if (scan_texture(dev, ctx, e)) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC vd;
+                memset(&vd, 0, sizeof(vd));
+                vd.Format = view_format(e->format);
+                vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                vd.Texture2D.MipLevels = 1;
+                if (SUCCEEDED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)e->tex, &vd, &e->srv)))
+                    confirm_entry(e, 1);
+                else
+                    release_entry(e);
+            }
+        }
+    }
+}
+
+/* The per-frame work. dev and ctx present the game's picture (overlays are drawn with them);
+ * tdev and tctx hold the screen's textures. They are the same device unless `foreign`. */
+static void pump_textures(IDXGISwapChain *sc, ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11Device *tdev,
+                          ID3D11DeviceContext *tctx, int foreign)
+{
     entry_t *nav = NULL, *first_screen = NULL;
+    void *tdev_id = foreign ? device_identity(tdev) : render_identity(tdev);
+    if (foreign)
+        g_overlay_family = -1; /* until the end below: nothing for control mode */
 
     if (shared_valid()) {
         g_app_overlay_percent = g_shared->overlay_percent;
@@ -2681,34 +3112,9 @@ static void pump(IDXGISwapChain *sc, ID3D11Device *dev, ID3D11DeviceContext *ctx
 
     for (int i = 0; i < MAX_ENTRIES; i++) {
         entry_t *e = &g_entries[i];
-        if (e->state == STATE_FREE || e->dev != dev)
+        if (e->state == STATE_FREE || e->dev_id != tdev_id)
             continue;
-        if (e->state == STATE_PENDING && e->kind == KIND_SCREEN &&
-            g_frame_no - e->born_frame >= screen_scan_age[e->attempts]) {
-            if (scan_texture(dev, ctx, e))
-                confirm_entry(e, MAX_SCREEN_TARGETS);
-            else if (++e->attempts == (int)(sizeof(screen_scan_age) / sizeof(screen_scan_age[0])))
-                release_entry(e);
-        } else if (e->state == STATE_PENDING && e->kind == KIND_NAV) {
-            /* The game only draws the map once a truck is on the road, so keep checking. */
-            unsigned interval = e->attempts < 4 ? 15u << e->attempts : 300u;
-            if (g_frame_no - e->born_frame >= interval) {
-                e->born_frame = g_frame_no;
-                if (e->attempts < 100)
-                    e->attempts++;
-                if (scan_texture(dev, ctx, e)) {
-                    D3D11_SHADER_RESOURCE_VIEW_DESC vd;
-                    memset(&vd, 0, sizeof(vd));
-                    vd.Format = view_format(e->format);
-                    vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-                    vd.Texture2D.MipLevels = 1;
-                    if (SUCCEEDED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)e->tex, &vd, &e->srv)))
-                        confirm_entry(e, 1);
-                    else
-                        release_entry(e);
-                }
-            }
-        }
+        scan_pending(tdev, tctx, e);
         if (e->state == STATE_TARGET && e->kind == KIND_NAV)
             nav = e;
         if (e->state == STATE_TARGET && e->kind == KIND_SCREEN && !first_screen)
@@ -2739,13 +3145,13 @@ static void pump(IDXGISwapChain *sc, ID3D11Device *dev, ID3D11DeviceContext *ctx
         if (!g_screen_off_applied || g_targets_dirty) {
             for (int i = 0; i < MAX_ENTRIES; i++) {
                 entry_t *e = &g_entries[i];
-                if (e->state != STATE_TARGET || e->kind != KIND_SCREEN || e->dev != dev || !ensure_video(dev, e->family))
+                if (e->state != STATE_TARGET || e->kind != KIND_SCREEN || e->dev_id != tdev_id || !ensure_video(tdev, e->family))
                     continue;
                 video_t *v = &g_video[e->family];
-                ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)v->tex, 0, NULL, g_black, CABINPLAY_WIDTH * 4, 0);
-                ID3D11DeviceContext_GenerateMips(ctx, v->srv);
+                ID3D11DeviceContext_UpdateSubresource(tctx, (ID3D11Resource *)v->tex, 0, NULL, g_black, CABINPLAY_WIDTH * 4, 0);
+                ID3D11DeviceContext_GenerateMips(tctx, v->srv);
                 for (UINT m = 0; m < e->mips && m + e->mip_offset < VIDEO_MIPS; m++)
-                    ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)e->tex, m, 0, 0, 0,
+                    ID3D11DeviceContext_CopySubresourceRegion(tctx, (ID3D11Resource *)e->tex, m, 0, 0, 0,
                                                               (ID3D11Resource *)v->tex, m + e->mip_offset, NULL);
             }
             g_screen_off_applied = 1;
@@ -2760,8 +3166,10 @@ static void pump(IDXGISwapChain *sc, ID3D11Device *dev, ID3D11DeviceContext *ctx
     if (!g_have_frame)
         return;
 
+    /* The map is put in on the device that holds the screen, with drawing resources of its own there. */
+    gfx_t *tg = foreign ? &g_gfx_t : &g_gfx;
     int show_map = nav && !g_blanked && shared_valid() && (g_shared->app_flags & CABINPLAY_APP_NAV_VISIBLE) &&
-                   ensure_gfx(dev);
+                   ensure_gfx_of(tg, tdev);
     /* Leaving the map needs one more upload to put the plain frame back. */
     if (fresh || g_targets_dirty || show_map || g_map_was_shown) {
         g_targets_dirty = 0;
@@ -2769,26 +3177,145 @@ static void pump(IDXGISwapChain *sc, ID3D11Device *dev, ID3D11DeviceContext *ctx
         int uploaded[FAMILY_COUNT] = {0, 0};
         for (int i = 0; i < MAX_ENTRIES; i++) {
             entry_t *e = &g_entries[i];
-            if (e->state != STATE_TARGET || e->kind != KIND_SCREEN || e->dev != dev || !ensure_video(dev, e->family))
+            if (e->state != STATE_TARGET || e->kind != KIND_SCREEN || e->dev_id != tdev_id || !ensure_video(tdev, e->family))
                 continue;
             video_t *v = &g_video[e->family];
             if (!uploaded[e->family]) {
                 if (show_map)
-                    composite_with_map(ctx, v, nav);
+                    composite_with_map(tg, tctx, v, nav);
                 else
-                    ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)v->tex, 0, NULL,
+                    ID3D11DeviceContext_UpdateSubresource(tctx, (ID3D11Resource *)v->tex, 0, NULL,
                                                           frame_for_family(e->family), CABINPLAY_WIDTH * 4, 0);
-                ID3D11DeviceContext_GenerateMips(ctx, v->srv);
+                ID3D11DeviceContext_GenerateMips(tctx, v->srv);
                 uploaded[e->family] = 1;
             }
             for (UINT m = 0; m < e->mips && m + e->mip_offset < VIDEO_MIPS; m++)
-                ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)e->tex, m, 0, 0, 0,
+                ID3D11DeviceContext_CopySubresourceRegion(tctx, (ID3D11Resource *)e->tex, m, 0, 0, 0,
                                                           (ID3D11Resource *)v->tex, m + e->mip_offset, NULL);
         }
     }
 
-    if ((g_control || overlay_shown() > 0 || cover_left() > 0) && g_video[first_screen->family].tex && ensure_gfx(dev))
+    int overlay = g_control || overlay_shown() > 0 || cover_left() > 0;
+    if (foreign) {
+        /* control mode is drawn by the presenting side (foreign_present), from a copy */
+        foreign_capture(tctx, first_screen->family, overlay && show_map);
+        return;
+    }
+    if (overlay && g_video[first_screen->family].tex && ensure_gfx(dev))
         draw_overlay(sc, dev, ctx, &g_video[first_screen->family]);
+}
+
+static void release_foreign_resources(void)
+{
+    for (int i = 0; i < FAMILY_COUNT; i++)
+        release_video(&g_video_p[i]);
+    release_readback();
+    release_gfx_of(&g_gfx_t);
+    free(g_overlay_pixels);
+    g_overlay_pixels = NULL;
+    g_overlay_map = 0;
+    g_overlay_family = -1;
+}
+
+/* Normally the game creates the screen's textures on the device it presents with. On some PCs
+ * something else presents the picture with a device of its own (seen on a laptop with an RTX
+ * 4060, 2026-12-16: the screen's textures waited on another device and were never read). Then
+ * the screen is read and written on the device it belongs to, on the game's own thread, in its
+ * telemetry frame end (on_game_frame): Present and the telemetry run on one thread (measured
+ * 2026-12-17), and that context is the game's to use there. Never with Direct3D's multithread
+ * protection: switching it on makes the context call other functions, and hooks other plugins
+ * put on the usual ones (WestPlay finds its screen so) would no longer see the game's calls.
+ * Called with g_lock held. Returns that other device, AddRef'd, or NULL for the usual case: a
+ * screen found on the picture's device, or nothing found yet before a vehicle is in. Textures
+ * waiting elsewhere before then may be an overlay's: they do not switch anything on. */
+static ID3D11Device *choose_texture_device(void *dev_id)
+{
+    entry_t *target = NULL, *waiting = NULL;
+    for (int i = 0; i < MAX_ENTRIES; i++) {
+        entry_t *e = &g_entries[i];
+        if (e->state == STATE_FREE || e->kind != KIND_SCREEN)
+            continue;
+        if (e->dev_id == dev_id) {
+            if (e->state == STATE_TARGET)
+                return NULL;
+            continue;
+        }
+        if (e->state == STATE_TARGET && (!target || e->serial > target->serial))
+            target = e;
+        else if (e->state == STATE_PENDING && (!waiting || e->born_frame > waiting->born_frame))
+            waiting = e;
+    }
+    entry_t *e = target ? target : g_have_truck ? waiting : NULL;
+    if (!e)
+        return NULL;
+    ID3D11Device_AddRef(e->dev);
+    return e->dev;
+}
+
+static int g_foreign; /* the screen's textures are on another device than the picture's */
+
+/* Runs once per presented frame on the render thread, with g_lock held. */
+static void pump(IDXGISwapChain *sc, ID3D11Device *dev, ID3D11DeviceContext *ctx, void *dev_id)
+{
+    static int foreign_logged;
+    if (g_present_dev != dev_id) {
+        g_present_dev = dev_id;
+        logf_("game picture presented with device %p (feature level 0x%x, creation flags 0x%x)", dev_id,
+              (unsigned)ID3D11Device_GetFeatureLevel(dev), ID3D11Device_GetCreationFlags(dev));
+    }
+    diag_tick();
+    ID3D11Device *tdev = choose_texture_device(dev_id);
+    if (!tdev) {
+        if (g_foreign) {
+            g_foreign = 0;
+            release_foreign_resources();
+            logf_("screen textures are on the picture's device again");
+        }
+        pump_textures(sc, dev, ctx, dev, ctx, 0);
+        return;
+    }
+    if (!foreign_logged) {
+        foreign_logged = 1;
+        logf_("screen textures wait on another device (%p) than the picture's (%p): handled on the game's thread",
+              device_identity(tdev), dev_id);
+    }
+    g_foreign = 1;
+    /* Textures waiting on the picture's device are still read: should the game make its screen
+     * there after all (a new device, say), the usual way takes over again. */
+    for (int i = 0; i < MAX_ENTRIES; i++)
+        if (g_entries[i].state == STATE_PENDING && g_entries[i].dev_id == dev_id)
+            scan_pending(dev, ctx, &g_entries[i]);
+    foreign_present(sc, dev, ctx);
+    ID3D11Device_Release(tdev);
+}
+
+/* The telemetry's frame end, on the game's thread: the screen's work when it is on another
+ * device than the picture's (see choose_texture_device). */
+static void on_game_frame(void)
+{
+    if (!g_hooked || !g_locks_ready || !g_foreign || !g_present_dev)
+        return;
+    EnterCriticalSection(&g_lock);
+    ID3D11Device *tdev = g_foreign ? choose_texture_device(g_present_dev) : NULL;
+    if (tdev) {
+        ID3D11DeviceContext *tctx = NULL;
+        ID3D11Device_GetImmediateContext(tdev, &tctx);
+        if (tctx) {
+            g_frame_no++; /* the scans' clock, also when nothing presents meanwhile */
+            pump_textures(NULL, NULL, NULL, tdev, tctx, 1);
+            ID3D11DeviceContext_Release(tctx);
+        }
+        ID3D11Device_Release(tdev);
+    }
+    LeaveCriticalSection(&g_lock);
+}
+
+static HANDLE g_modules_thread;
+
+static DWORD WINAPI modules_thread(LPVOID unused)
+{
+    log_other_modules();
+    return 0;
 }
 
 static void on_present(IDXGISwapChain *sc)
@@ -2802,43 +3329,74 @@ static void on_present(IDXGISwapChain *sc)
             g_game_window = d.OutputWindow;
     }
     subclass_game_window();
+    static int threads_logged;
+    if (!threads_logged && g_game_thread) {
+        threads_logged = 1;
+        DWORD here = GetCurrentThreadId();
+        logf_("threads: Present on %lu, the game's telemetry frames on %lu (%s)", here, g_game_thread,
+              here == g_game_thread ? "the same" : "DIFFERENT");
+    }
     ID3D11DeviceContext *ctx = NULL;
     ID3D11Device_GetImmediateContext(dev, &ctx);
     if (ctx) {
+        void *dev_id = render_identity(dev);
         EnterCriticalSection(&g_lock);
         g_frame_no++;
-        pump(sc, dev, ctx);
+        pump(sc, dev, ctx, dev_id);
         draw_notice(sc, dev, ctx);
         LeaveCriticalSection(&g_lock);
         ID3D11DeviceContext_Release(ctx);
+        /* A module snapshot holds the loader lock for a moment: not on the render thread. */
+        if (g_modules_wanted && !g_modules_thread && InterlockedExchange(&g_modules_wanted, 0))
+            g_modules_thread = CreateThread(NULL, 0, modules_thread, NULL, 0, NULL);
     }
     ID3D11Device_Release(dev);
 }
 
 /* ------------------------------------------------------------------ Direct3D hooks */
 
-static HRESULT STDMETHODCALLTYPE hk_CreateTexture2D(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC *desc,
-                                                    const D3D11_SUBRESOURCE_DATA *init, ID3D11Texture2D **out)
+typedef struct texture_check {
+    int verdict, kind;
+    int writable; /* create it DEFAULT instead of IMMUTABLE, so frames can be copied in */
+} texture_check_t;
+
+/* What CreateTexture2D and CreateTexture2D1 share: may the new texture be the screen or the map? */
+static texture_check_t check_new_texture(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC *desc,
+                                         const D3D11_SUBRESOURCE_DATA *init, const char *via)
 {
-    D3D11_TEXTURE2D_DESC patched;
-    int verdict = VERDICT_NO, kind = KIND_SCREEN;
-    if (desc && out && is_screen_desc(desc)) {
-        if (init && init[0].pSysMem)
-            verdict = pixels_have_marker(format_family(desc->Format), (const uint8_t *)init[0].pSysMem,
-                                         init[0].SysMemPitch, desc->Width, desc->Height)
-                          ? VERDICT_YES
-                          : VERDICT_NO;
-        else
-            verdict = VERDICT_MAYBE; /* filled in later; checked by reading it back */
-        if (verdict == VERDICT_YES && desc->Usage == D3D11_USAGE_IMMUTABLE) {
-            patched = *desc; /* must stay writable so frames can be copied in */
-            patched.Usage = D3D11_USAGE_DEFAULT;
-            desc = &patched;
+    texture_check_t c = {VERDICT_NO, KIND_SCREEN, 0};
+    const uint8_t *px = init && init[0].pSysMem ? (const uint8_t *)init[0].pSysMem : NULL;
+    if (is_screen_desc(desc)) {
+        InterlockedIncrement(&g_diag_candidates);
+        if (px) {
+            c.verdict = pixels_have_marker(format_family(desc->Format), px, init[0].SysMemPitch, desc->Width,
+                                           desc->Height)
+                            ? VERDICT_YES
+                            : VERDICT_NO;
+            InterlockedIncrement(c.verdict == VERDICT_YES ? &g_diag_marked : &g_diag_unmarked);
+        } else {
+            InterlockedIncrement(&g_diag_empty);
+            c.verdict = VERDICT_MAYBE; /* filled in later; checked by reading it back */
         }
-    } else if (desc && out && is_nav_desc(desc)) {
-        verdict = VERDICT_MAYBE;
-        kind = KIND_NAV;
-    } else if (desc && desc->Width == CABINPLAY_NAV_WIDTH && desc->Height == CABINPLAY_NAV_HEIGHT &&
+        c.writable = c.verdict == VERDICT_YES && desc->Usage == D3D11_USAGE_IMMUTABLE;
+        if (g_diag_cand_lines < g_diag_cand_allowed && InterlockedIncrement(&g_diag_cand_lines) <= g_diag_cand_allowed) {
+            char data[64];
+            if (px)
+                snprintf(data, sizeof(data), "%s, top-left bytes %02x %02x %02x %02x",
+                         c.verdict == VERDICT_YES ? "the marker" : "other pixels", px[0], px[1], px[2], px[3]);
+            else
+                snprintf(data, sizeof(data), "empty");
+            void *id = device_identity(dev);
+            logf_("screen-sized texture via %s: %ux%u, format %d, %u mips, usage %d, bind 0x%x, cpu 0x%x, misc 0x%x, "
+                  "%s; device %p (%s, creation flags 0x%x), thread %lu",
+                  via, desc->Width, desc->Height, (int)desc->Format, desc->MipLevels, (int)desc->Usage,
+                  desc->BindFlags, desc->CPUAccessFlags, desc->MiscFlags, data, id, device_relation(id),
+                  ID3D11Device_GetCreationFlags(dev), GetCurrentThreadId());
+        }
+    } else if (is_nav_desc(desc)) {
+        c.verdict = VERDICT_MAYBE;
+        c.kind = KIND_NAV;
+    } else if (desc->Width == CABINPLAY_NAV_WIDTH && desc->Height == CABINPLAY_NAV_HEIGHT &&
                (desc->BindFlags & D3D11_BIND_RENDER_TARGET)) {
         /* Right size for the map but not a kind this plugin can read: worth knowing about. */
         static int reported;
@@ -2846,9 +3404,61 @@ static HRESULT STDMETHODCALLTYPE hk_CreateTexture2D(ID3D11Device *dev, const D3D
             logf_("ignored a %ux%u render target: format %d, %u samples, bind flags 0x%x", desc->Width, desc->Height,
                   (int)desc->Format, desc->SampleDesc.Count, desc->BindFlags);
     }
+    /* The marker where the search does not look (a smaller mip than it accepts, a format or
+     * kind of texture it passes over): the screen did reach the game, but was not taken. */
+    if (c.verdict == VERDICT_NO && px && desc->Width && desc->Height && format_family(desc->Format) != FAMILY_NONE &&
+        !is_screen_desc(desc) &&
+        pixels_have_marker(format_family(desc->Format), px, init[0].SysMemPitch, desc->Width, desc->Height)) {
+        InterlockedIncrement(&g_diag_odd);
+        if (InterlockedIncrement(&g_diag_odd_lines) <= DIAG_LINES_MAX)
+            logf_("marker-coloured texture not taken (via %s): %ux%u, format %d, %u mips, usage %d, bind flags 0x%x, "
+                  "array %u, samples %u",
+                  via, desc->Width, desc->Height, (int)desc->Format, desc->MipLevels, (int)desc->Usage,
+                  desc->BindFlags, desc->ArraySize, desc->SampleDesc.Count);
+    }
+    return c;
+}
+
+static HRESULT STDMETHODCALLTYPE hk_CreateTexture2D(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC *desc,
+                                                    const D3D11_SUBRESOURCE_DATA *init, ID3D11Texture2D **out)
+{
+    InterlockedIncrement(&g_diag_calls);
+    texture_check_t c = {VERDICT_NO, KIND_SCREEN, 0};
+    D3D11_TEXTURE2D_DESC patched;
+    if (desc && out) {
+        c = check_new_texture(dev, desc, init, "CreateTexture2D");
+        if (c.writable) {
+            patched = *desc;
+            patched.Usage = D3D11_USAGE_DEFAULT;
+            desc = &patched;
+        }
+    }
     HRESULT hr = o_CreateTexture2D(dev, desc, init, out);
-    if (SUCCEEDED(hr) && verdict != VERDICT_NO && *out)
-        track_texture(dev, *out, kind, verdict);
+    if (SUCCEEDED(hr) && c.verdict != VERDICT_NO && *out)
+        track_texture(dev, *out, c.kind, c.verdict);
+    return hr;
+}
+
+/* Direct3D 11.3's way to make a texture. Its description starts with the older one. */
+static HRESULT STDMETHODCALLTYPE hk_CreateTexture2D1(ID3D11Device3 *dev, const D3D11_TEXTURE2D_DESC1 *desc,
+                                                     const D3D11_SUBRESOURCE_DATA *init, ID3D11Texture2D1 **out)
+{
+    InterlockedIncrement(&g_diag_calls1);
+    texture_check_t c = {VERDICT_NO, KIND_SCREEN, 0};
+    D3D11_TEXTURE2D_DESC1 patched;
+    if (desc && out) {
+        D3D11_TEXTURE2D_DESC d;
+        memcpy(&d, desc, sizeof(d));
+        c = check_new_texture((ID3D11Device *)dev, &d, init, "CreateTexture2D1");
+        if (c.writable) {
+            patched = *desc;
+            patched.Usage = D3D11_USAGE_DEFAULT;
+            desc = &patched;
+        }
+    }
+    HRESULT hr = o_CreateTexture2D1(dev, desc, init, out);
+    if (SUCCEEDED(hr) && c.verdict != VERDICT_NO && *out)
+        track_texture((ID3D11Device *)dev, (ID3D11Texture2D *)*out, c.kind, c.verdict);
     return hr;
 }
 
@@ -2918,7 +3528,16 @@ static int install_d3d_hooks(void)
         MH_STATUS c = MH_OK;
         if (sc1)
             c = MH_CreateHook((LPVOID)sc1->lpVtbl->Present1, (LPVOID)hk_Present1, (LPVOID *)&o_Present1);
-        logf_("hooks: CreateTexture2D=%d Present=%d Present1=%d", (int)a, (int)b, (int)c);
+        /* Not every Windows has Direct3D 11.3; without it the game cannot use it either. */
+        ID3D11Device3 *dev3 = NULL;
+        int t1 = -1;
+        if (SUCCEEDED(ID3D11Device_QueryInterface(dev, &IID_ID3D11Device3_, (void **)&dev3)) && dev3) {
+            if ((void *)dev3->lpVtbl->CreateTexture2D1 != (void *)dev->lpVtbl->CreateTexture2D)
+                t1 = (int)MH_CreateHook((LPVOID)dev3->lpVtbl->CreateTexture2D1, (LPVOID)hk_CreateTexture2D1,
+                                        (LPVOID *)&o_CreateTexture2D1);
+            ID3D11Device3_Release(dev3);
+        }
+        logf_("hooks: CreateTexture2D=%d CreateTexture2D1=%d Present=%d Present1=%d", (int)a, t1, (int)b, (int)c);
         ok = a == MH_OK && b == MH_OK;
         if (sc1)
             IDXGISwapChain1_Release(sc1);
@@ -3054,7 +3673,7 @@ typedef struct scs_telemetry_init_params {
     int32_t(__stdcall *unregister_from_channel)(const char *name, uint32_t index, uint32_t type);
 } scs_telemetry_init_params_t; /* 64 bytes: scs_telemetry_init_params_v100_t */
 
-enum { SCS_EVENT_PAUSED = 3, SCS_EVENT_STARTED = 4, SCS_EVENT_CONFIGURATION = 5 };
+enum { SCS_EVENT_FRAME_END = 2, SCS_EVENT_PAUSED = 3, SCS_EVENT_STARTED = 4, SCS_EVENT_CONFIGURATION = 5 };
 enum { SCS_TYPE_BOOL = 1, SCS_TYPE_S32 = 2, SCS_TYPE_U32 = 3, SCS_TYPE_U64 = 4, SCS_TYPE_FLOAT = 5, SCS_TYPE_DOUBLE = 6,
        SCS_TYPE_DPLACEMENT = 11, SCS_TYPE_STRING = 12 };
 enum { SCS_CHANNEL_ON_CHANGE = 0, SCS_CHANNEL_EACH_FRAME = 1 };
@@ -3063,6 +3682,12 @@ static void __stdcall on_scs_event(uint32_t event, const void *info, void *conte
 {
     (void)info;
     (void)context;
+    if (event == SCS_EVENT_FRAME_END) {
+        g_game_thread = GetCurrentThreadId();
+        InterlockedIncrement(&g_game_frames);
+        on_game_frame();
+        return;
+    }
     if (event == SCS_EVENT_PAUSED)
         g_paused = 1;
     else if (event == SCS_EVENT_STARTED)
@@ -3207,8 +3832,14 @@ static void __stdcall on_scs_configuration(uint32_t event, const void *info, voi
         int bus = 0;
         for (size_t i = 0; i < sizeof(buses) / sizeof(buses[0]); i++)
             if (strstr(vehicle_id, buses[i])) bus = 1;
-        if (bus != g_is_bus || !g_have_truck)
+        if (bus != g_is_bus || !g_have_truck) {
             logf_("vehicle: %s (%s)", vehicle_id[0] ? vehicle_id : "no id", bus ? "bus" : "truck");
+            g_diag_due = GetTickCount64() + 30000; /* its cabin's textures load meanwhile */
+            /* a few more candidate lines for its cabin, within the cap for the whole run */
+            LONG allowed = g_diag_cand_lines + DIAG_CANDIDATE_LINES_PER_VEHICLE;
+            if (allowed > g_diag_cand_allowed)
+                g_diag_cand_allowed = allowed < DIAG_CANDIDATE_LINES_TOTAL ? allowed : DIAG_CANDIDATE_LINES_TOTAL;
+        }
         g_is_bus = bus;
     }
     if (truck)
@@ -3275,6 +3906,8 @@ static void register_telemetry(const scs_telemetry_init_params_t *p)
     if (!p || !p->register_for_event || !p->register_for_channel)
         return;
     const uint32_t none = 0xFFFFFFFFu; /* SCS_U32_NIL: not an array channel */
+    /* the game's frames, and on which thread they run (logged once, see on_present) */
+    p->register_for_event(SCS_EVENT_FRAME_END, on_scs_event, NULL);
     int ok = p->register_for_event(SCS_EVENT_PAUSED, on_scs_event, NULL) == 0 &&
              p->register_for_event(SCS_EVENT_STARTED, on_scs_event, NULL) == 0 &&
              p->register_for_channel("truck.electric.enabled", none, SCS_TYPE_BOOL, SCS_CHANNEL_EACH_FRAME, on_scs_bool,
@@ -3408,6 +4041,14 @@ __declspec(dllexport) int32_t scs_telemetry_init(uint32_t version, const scs_tel
 __declspec(dllexport) void scs_telemetry_shutdown(void)
 {
     if (g_hooked) {
+        diag_summary("game closing");
+        if (g_modules_thread) {
+            WaitForSingleObject(g_modules_thread, 3000);
+            CloseHandle(g_modules_thread);
+            g_modules_thread = NULL;
+        }
+        if (!g_modules_logged)
+            log_other_modules();
         set_control(0);
         unsubclass_game_window();
         MH_DisableHook(MH_ALL_HOOKS);
@@ -3432,6 +4073,8 @@ __declspec(dllexport) void scs_telemetry_shutdown(void)
                 release_entry(&g_entries[i]);
         for (int i = 0; i < FAMILY_COUNT; i++)
             release_video(&g_video[i]);
+        release_foreign_resources();
+        g_foreign = 0;
         release_gfx();
         LeaveCriticalSection(&g_lock);
     }

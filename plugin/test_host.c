@@ -9,6 +9,8 @@
 #define DIRECTINPUT_VERSION 0x0800
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_3.h>
+#include <d3d11_4.h>
 #include <dinput.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -299,11 +301,14 @@ static int count_events(const cabinplay_state_t *state, uint32_t from, uint32_t 
     return n;
 }
 
+/* One game frame: the picture presented, then the telemetry's frame end, as the game does them. */
 static void present(cabinplay_frame_header_t *hdr, int frames)
 {
     for (int i = 0; i < frames; i++) {
         hdr->heartbeat_ms = GetTickCount64();
         IDXGISwapChain_Present(sc, 0, 0);
+        if (g_event_cb[2])
+            g_event_cb[2](2, NULL, NULL);
     }
 }
 
@@ -406,6 +411,107 @@ int main(int argc, char **argv)
     const uint8_t marker_rgba[4] = {CABINPLAY_MARKER_R, CABINPLAY_MARKER_G, CABINPLAY_MARKER_B, 0xFF};
     const uint8_t other[4] = {0x40, 0x41, 0x42, 0xFF};
 
+    /* Something else presents the game's picture with a device of its own (an RTX 4060 laptop,
+     * 2026-12-16): the screen's texture lives on another device than the swap chain's, and is
+     * created empty and filled afterwards. Done first, while no other screen is known. */
+    printf("G: screen texture on another device than the one presenting, filled after creation\n");
+    ID3D11Device *gdev = NULL;
+    ID3D11DeviceContext *gctx = NULL;
+    ID3D11Texture2D *g = NULL;
+    if (SUCCEEDED(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &gdev, NULL,
+                                    &gctx))) {
+        ID3D11Device *pdev = dev;
+        ID3D11DeviceContext *pctx = ctx;
+        dev = gdev, ctx = gctx;
+        g = make_texture(1024, 512, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, D3D11_USAGE_DEFAULT, marker_bgra, 0);
+        dev = pdev, ctx = pctx;
+        g_event_cb[4](4, NULL, NULL);
+        send_bool("truck.electric.enabled", 1);
+        present(hdr, 40);
+        uint8_t gp0[4];
+        dev = gdev, ctx = gctx;
+        read_pixel(g, 0, 400, 200, gp0);
+        dev = pdev, ctx = pctx;
+        check(gp0[0] == CABINPLAY_MARKER_B && gp0[1] == CABINPLAY_MARKER_G, "left alone before a vehicle is in (an overlay's?)");
+        named_t g_truck[] = {attr_text("brand", "Scania"), attr_text("name", "S"), {0}};
+        send_config("truck", g_truck);
+        present(hdr, 40);
+        uint8_t gp[4];
+        dev = gdev, ctx = gctx;
+        read_pixel(g, 0, 400, 200, gp);
+        dev = pdev, ctx = pctx;
+        check(gp[0] == 100 && gp[1] == 100 && gp[2] == 0x90, "read and written on its own device");
+
+        /* the map: the game's navigation render target lives on that device too */
+        hdr->sequence |= 1;
+        for (UINT y = 0; y < CABINPLAY_HEIGHT; y++)
+            for (UINT x = 0; x < CABINPLAY_WIDTH; x++) {
+                uint8_t *q = pixels + (y * CABINPLAY_WIDTH + x) * 4;
+                int card = x >= 120 && x < 320 && y >= 300 && y < 480;
+                if (x >= CABINPLAY_DOCK_WIDTH && !card) {
+                    q[0] = CABINPLAY_KEY_B, q[1] = CABINPLAY_KEY_G, q[2] = CABINPLAY_KEY_R;
+                } else {
+                    q[0] = 30, q[1] = 60, q[2] = 90;
+                }
+            }
+        hdr->sequence++;
+        hdr->app_flags = CABINPLAY_APP_NAV_VISIBLE;
+        dev = gdev, ctx = gctx;
+        ID3D11Texture2D *gnav = make_nav_target(0);
+        dev = pdev, ctx = pctx;
+        present(hdr, 40);
+        dev = gdev, ctx = gctx;
+        read_pixel(g, 0, 600, 100, gp); /* BGRA; map is R=200, G=row/4, B=40 */
+        dev = pdev, ctx = pctx;
+        check(near_(gp[2], 200, 2) && near_(gp[1], 25, 2) && near_(gp[0], 40, 2), "the map shows on it");
+
+        /* control mode: the screen drawn over the game with the presenting device */
+        control(1);
+        present(hdr, 2);
+        Sleep(300);
+        present(hdr, 6); /* the map comes over one frame late */
+        ID3D11Texture2D *gback = NULL;
+        IDXGISwapChain_GetBuffer(sc, 0, &IID_ID3D11Texture2D, (void **)&gback);
+        /* 60 % of 1280 x 720: 768 x 384 at (256, 168); frame pixel (600, 100) lands on (706, 243) */
+        read_pixel(gback, 0, 706, 243, gp); /* RGBA back buffer */
+        check(near_(gp[0], 200, 3) && near_(gp[1], 25, 3) && near_(gp[2], 40, 3), "control mode shows it, map included");
+        hdr->app_flags = 0;
+        present(hdr, 3);
+        read_pixel(gback, 0, 406, 468, gp); /* the card at frame (200, 400) */
+        check(near_(gp[0], 90, 2) && near_(gp[1], 60, 2) && near_(gp[2], 30, 2), "and the app's frame without the map");
+        ID3D11Texture2D_Release(gback);
+        control(0);
+        present(hdr, 5);
+        Sleep(600);
+        present(hdr, 5);
+        dev = gdev, ctx = gctx;
+        ID3D11Texture2D_Release(gnav);
+        dev = pdev, ctx = pctx;
+
+        /* Direct3D's multithread protection makes a context call other functions: hooks other
+         * plugins put on the usual ones (WestPlay's) would no longer see the game's calls. */
+        static const IID iid_mt = {0x9b7e4e00, 0x342c, 0x4106, {0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0}};
+        ID3D11Multithread *gmt = NULL;
+        int protected_ = -1;
+        if (SUCCEEDED(ID3D11DeviceContext_QueryInterface(gctx, &iid_mt, (void **)&gmt)) && gmt) {
+            protected_ = ID3D11Multithread_GetMultithreadProtected(gmt);
+            ID3D11Multithread_Release(gmt);
+        }
+        check(protected_ == 0, "the game's context is left as it was (no multithread protection)");
+
+        /* back to the frame the checks below expect: its pixels encode their own coordinates */
+        hdr->sequence |= 1;
+        for (UINT y = 0; y < CABINPLAY_HEIGHT; y++)
+            for (UINT x = 0; x < CABINPLAY_WIDTH; x++) {
+                uint8_t *q = pixels + (y * CABINPLAY_WIDTH + x) * 4;
+                q[0] = (uint8_t)(x / 4), q[1] = (uint8_t)(y / 2), q[2] = 0x90, q[3] = 0xFF;
+            }
+        hdr->sequence++;
+        present(hdr, 2);
+    } else {
+        check(0, "a second Direct3D device");
+    }
+
     ID3D11Texture2D *a = make_texture(1024, 512, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, D3D11_USAGE_IMMUTABLE, marker_bgra, 1);
     ID3D11Texture2D *b = make_texture(512, 256, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, marker_bgra, 0);
     ID3D11Texture2D *c = make_texture(1024, 512, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, D3D11_USAGE_DEFAULT, marker_rgba, 1);
@@ -434,6 +540,52 @@ int main(int argc, char **argv)
     printf("D: unrelated texture of the same size\n");
     read_pixel(d, 0, 400, 200, px);
     check(memcmp(px, other, 4) == 0, "left untouched");
+
+    printf("H: made with CreateTexture2D1 (Direct3D 11.3)\n");
+    {
+        static const IID iid_dev3 = {0xa05c8c37, 0xd2c6, 0x4732, {0xb3, 0xa0, 0x9c, 0xe0, 0xb0, 0xdc, 0x9a, 0xe6}};
+        ID3D11Device3 *dev3 = NULL;
+        if (SUCCEEDED(ID3D11Device_QueryInterface(dev, &iid_dev3, (void **)&dev3)) && dev3) {
+            D3D11_TEXTURE2D_DESC1 d1;
+            memset(&d1, 0, sizeof(d1));
+            d1.Width = 1024;
+            d1.Height = 512;
+            d1.MipLevels = 11;
+            d1.ArraySize = 1;
+            d1.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+            d1.SampleDesc.Count = 1;
+            d1.Usage = D3D11_USAGE_IMMUTABLE;
+            d1.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            uint8_t *mp = (uint8_t *)malloc(1024 * 512 * 4);
+            for (size_t i = 0; i < 1024 * 512; i++)
+                memcpy(mp + i * 4, marker_bgra, 4);
+            D3D11_SUBRESOURCE_DATA in1[11];
+            for (UINT m = 0; m < 11; m++) {
+                in1[m].pSysMem = mp;
+                in1[m].SysMemPitch = ((1024u >> m) ? (1024u >> m) : 1u) * 4;
+                in1[m].SysMemSlicePitch = 0;
+            }
+            ID3D11Texture2D1 *h = NULL;
+            HRESULT h_hr = ID3D11Device3_CreateTexture2D1(dev3, &d1, in1, &h);
+            free(mp);
+            present(hdr, 5);
+            uint8_t hp[4] = {0, 0, 0, 0};
+            if (SUCCEEDED(h_hr) && h)
+                read_pixel((ID3D11Texture2D *)h, 0, 400, 200, hp);
+            check(hp[0] == 100 && hp[1] == 100 && hp[2] == 0x90, "mip 0 holds the published frame");
+            if (h)
+                ID3D11Texture2D1_Release(h);
+            ID3D11Device3_Release(dev3);
+        } else {
+            printf("  (no Direct3D 11.3 on this PC: skipped)\n");
+        }
+    }
+
+    /* For the log only (checked at the end): the marker at a size the search does not take,
+     * and a near-black texture of the screen's size that is not the marker. */
+    const uint8_t dark[4] = {0x08, 0x07, 0x06, 0xFF};
+    ID3D11Texture2D *e = make_texture(128, 64, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, D3D11_USAGE_IMMUTABLE, marker_bgra, 1);
+    ID3D11Texture2D *f = make_texture(1024, 512, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, D3D11_USAGE_IMMUTABLE, dark, 1);
 
     printf("state shared with the app\n");
     send_float("truck.speed", 25.0f);
@@ -1023,7 +1175,45 @@ int main(int argc, char **argv)
     ID3D11Texture2D_Release(b);
     ID3D11Texture2D_Release(c);
     ID3D11Texture2D_Release(d);
+    ID3D11Texture2D_Release(e);
+    ID3D11Texture2D_Release(f);
+    if (g)
+        ID3D11Texture2D_Release(g);
     shutdown();
+    if (gctx)
+        ID3D11DeviceContext_Release(gctx);
+    if (gdev)
+        ID3D11Device_Release(gdev);
+
+    printf("what the log says about the screen search\n");
+    char log_path[MAX_PATH];
+    snprintf(log_path, sizeof(log_path), "%s", argv[1]);
+    char *ext = strrchr(log_path, '.');
+    if (ext)
+        strcpy(ext, ".log");
+    static char log_text[1 << 20];
+    size_t log_len = 0;
+    FILE *lf = fopen(log_path, "rb");
+    if (lf) {
+        log_len = fread(log_text, 1, sizeof(log_text) - 1, lf);
+        fclose(lf);
+    }
+    log_text[log_len] = 0;
+    check(strstr(log_text, "marker-coloured texture not taken (via CreateTexture2D): 128x64, format 91") != NULL,
+          "marker at a size not taken is logged");
+    check(strstr(log_text, "screen-sized texture via CreateTexture2D: 1024x512, format 91, 11 mips, usage 1, bind 0x8, "
+                           "cpu 0x0, misc 0x0, other pixels, top-left bytes 08 07 06 ff; device ") != NULL,
+          "a screen-sized texture is logged with its pixels and device");
+    check(strstr(log_text, "screen-sized texture via CreateTexture2D1: 1024x512") != NULL,
+          "one made with CreateTexture2D1 too");
+    check(strstr(log_text, "screen textures wait on another device") != NULL &&
+              strstr(log_text, "on another device than the picture's") != NULL,
+          "a screen on another device is logged");
+    check(strstr(log_text, "screen textures are on the picture's device again") != NULL,
+          "and the way back when the game makes one on its own device");
+    check(strstr(log_text, "screen search (game closing): ") != NULL &&
+              strstr(log_text, "1 marker-coloured texture(s) not taken") != NULL,
+          "summary written as the game closes");
     IDXGISwapChain_Release(sc);
     ID3D11DeviceContext_Release(ctx);
     ID3D11Device_Release(dev);
